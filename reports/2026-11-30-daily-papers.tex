@@ -1,0 +1,94 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: What a Forecasting Leaderboard Can Establish ---\\Resolution Reporting for Zero-Shot Time-Series Models}
+\author{Auto-generated Report}
+\date{November 30, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Public leaderboards for zero-shot time-series forecasting models display precise-looking rankings, but no forecasting leaderboard reports the smallest performance difference its evaluation data can actually detect---its \emph{resolution}. Sikder and Pillutla~\cite{sikder2026vernier} demonstrate that this resolution is far coarser than the gaps between neighboring entries, meaning that the strict orderings shown on leaderboards are statistically unwarranted. Because foundation models for time series (TimesFM, Chronos, Moirai, Toto) are deployed zero-shot without task-specific fine-tuning, leaderboard performance is essentially the sole evidence for choosing one model over another. If the leaderboard cannot reliably distinguish between models, practitioners are making selection decisions based on noise.
+
+Beyond resolution, the paper identifies three compounding issues: (a)~\textbf{pool-dependent ranking rules} where unrelated submissions change the ordering of untouched entries; (b)~\textbf{undisclosed evaluation settings} (history length, sampling parameters) that affect scores by up to 15\%; and (c)~a \textbf{reproducibility crisis} where 9 of 10 top entries on GIFT-Eval declare no reproduction code. The tool is named ``Vernier'' after the vernier caliper, framing leaderboards as measurement instruments that need calibrated resolution.
+
+\subsection{Method}
+\textbf{Vernier} is an open-source tool that takes per-dataset scores from any leaderboard and produces three analyses.
+
+\textbf{Resolution detection.} The minimum detectable effect (MDE) is:
+\[
+  \text{MDE} = (t_{0.975,\nu} + t_{0.80,\nu}) \times \text{SE}(\Delta),
+\]
+where $\text{SE}(\Delta)$ is the cluster-robust standard error (CR2 estimator with Satterthwaite degrees of freedom $\nu$) of the difference between two entries. Each independent data source (dataset) is treated as a cluster; within-dataset configurations (different horizons, frequencies) are correlated observations. Resolution is the median MDE across all neighboring top-10 pairs. The \textbf{ratio} (resolution / median gap) quantifies overprecision: ratio $> 1$ means the board displays finer distinctions than its data supports.
+
+\textbf{Leader-separability (tier identification).} Pairwise CR2 $t$-tests between all top-10 pairs at the 5\% level with Holm correction for multiple comparisons (45 pairs). An \textbf{exact sign-flip test} is also provided:
+\[
+  p(\mathbf{D}) = 2^{-G}\bigl|\{s \in \{-1,+1\}^G : T(s_1 D_1, \ldots, s_G D_G) \geq T(\mathbf{D})\}\bigr|,
+\]
+where $G$ is the number of independent sources and $D_g$ are per-source differences---a randomization test valid without assumptions on cluster count or tail behavior.
+
+\textbf{Pool dependence testing (bystander test).} Rankings based on mean rank or win rate are pool-dependent: an entry's score changes when other entries join or leave. Vernier replays the version history of a leaderboard, checking whether untouched top-10 pairs reverse their ordering when unrelated submissions arrive. Pool-independent alternatives (geometric mean of scaled errors, skill scores) are tested in parallel.
+
+\textbf{History length experiment.} Four open models (Chronos-Bolt-base, Moirai-2.0-R-small, TimesFM-2.5-200M, Toto-Open-Base-1.0) are run on 70 GIFT-Eval configurations under documented vs.\ 512-step maximum history lengths. Effects are measured as $\log(\text{MASE}_{512}/\text{MASE}_{\text{documented}})$ with a pre-registered discovery/confirmation split (12/58 configurations).
+
+\subsection{Results}
+Vernier analyzes six leaderboards: GIFT-Eval (128 entries, 28 datasets), fev-bench (40 entries, 39 families), fev-bench-mini (40 entries, 15 families), Chronos Benchmark~II (21 entries, 19 sources), TIME (43 entries, 39 datasets), and BOOM (23 entries, 2,554 series).
+
+\begin{itemize}
+  \item \textbf{Systematic overprecision:} Resolution-to-gap ratios range from \textbf{3.6$\times$} (fev-bench) to \textbf{19$\times$} (Chronos~II), meaning leaderboards display 3.6 to 19 times more precision than their data supports. Only BOOM (2,554 independent series) achieves a sub-1 ratio (0.63$\times$), meaning it can actually resolve its top-10 entries. For GIFT-Eval to resolve the median gap at places 4--5, it would need approximately \textbf{1,342 datasets}---48$\times$ more than the current 28.
+  \item \textbf{No separation in top 10:} On GIFT-Eval, fev-bench, Chronos~II, and TIME: \textbf{0 of 9} neighboring top-10 pairs separate after Holm correction. On BOOM: \textbf{9 of 9} separate. The leading tier on GIFT-Eval contains only 3 entries under mean rank (expanding to 17 under geometric mean).
+  \item \textbf{Pool dependence:} Across four boards, \textbf{43 untouched top-10 pairs reversed} in 31 of 226 updates when unrelated submissions arrived. Example: on 2026-09-07, three new entries completely reversed the order of three existing entries on GIFT-Eval. Removing any single entry reorders the top 10 in 21\% of cases; adding a near-copy reorders in 33\%. Under pool-independent rules: \textbf{0 reversals}.
+  \item \textbf{History length effects:} TimesFM-2.5-200M and Toto-Open-Base-1.0 each show \textbf{+15.3\%} MASE degradation when history is capped at 512 steps vs.\ documented lengths ($p{=}0.001$, Holm-corrected). The top-10 spread on these configurations is only 11.8\%---undisclosed evaluation settings shift scores by amounts comparable to the entire leaderboard spread. Newer models show even larger effects: TimesFM-3 (+31.8\%), Timestral-209M (+28.9\%).
+  \item \textbf{Reproducibility:} 9 of 10 top GIFT-Eval entries are agentic pipelines, 9 of 10 declare no reproduction code, and only 17 of 130 total entries declare test-data leakage status.
+  \item \textbf{Test validity:} The CR2 test maintains a \textbf{5.2\% false alarm rate} (at 5\% nominal), vs.\ 6--10\% for percentile bootstrap. However, under the geometric mean rule, all tests inflate to ${\sim}$15.7\% due to extreme source concentration.
+\end{itemize}
+
+\subsection{Limitations}
+The analysis covers six leaderboards; other forecasting benchmarks not structured as leaderboards are excluded. With only 15--39 independent data sources on most boards, statistical power is fundamentally limited---the 48$\times$ multiplier to reach adequate resolution on GIFT-Eval is infeasible. The CR2 test inflates to ${\sim}$15.7\% under the geometric mean rule due to source concentration, requiring fallback to Wilcoxon signed-rank tests. The history length experiment covers only four open-weight models; closed-source and agentic pipeline entries (which dominate the top 10) could not be evaluated. Vernier requires per-dataset scores, so boards publishing only aggregates cannot be analyzed. Cross-board independence is imperfect (14 dataset families are shared between GIFT-Eval and fev-bench). The paper assesses leaderboard measurement quality, not model quality---it cannot determine which model is truly best, only that the leaderboard cannot determine this either.
+
+\subsection{Relevance to My Research}
+This paper is directly relevant to \emph{time series forecasting} (Topic~5) and provides critical infrastructure for evaluating the foundation models we have reviewed: Timer-S1, QuitoBench, Nexus, SAGA, Toto~2.0, TinyCast, Forecast Collapse, LLaTiSA, Koopman Generative Operators, and PACT. The finding that GIFT-Eval's resolution is 7.5$\times$ coarser than its displayed gaps means that the rankings we have cited in prior reviews may not reflect genuine performance differences. The 48$\times$ dataset multiplier needed for adequate resolution quantifies a fundamental scalability challenge for time-series benchmarking: unlike NLP (where text data is abundant), independent time-series datasets are expensive to curate and inherently limited in diversity. The pool-dependence finding (43 reversals from unrelated submissions) undermines the stability of any leaderboard-based model comparison. Combined with our review of Forecast Collapse (Review~\#113, which showed that TSFMs can silently degenerate to trivial predictors), Vernier's resolution analysis suggests that many reported ``improvements'' in time-series forecasting may be within measurement noise. The practical recommendation---adopt pool-independent rules (geometric mean) and report confidence tiers rather than strict orderings---directly impacts how we evaluate and compare the foundation models studied in our research.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Resolution-Aware Benchmark Design for Time-Series Foundation Models}
+\textbf{Gap:} Vernier diagnoses the resolution problem but does not solve it---the tool measures how coarse existing leaderboards are, but the fundamental bottleneck (insufficient independent datasets) remains. GIFT-Eval needs 1,342 datasets to resolve its median top-10 gap, but curating independent time-series datasets at this scale is impractical with current approaches. The paper identifies that BOOM achieves sub-1 resolution with 2,554 independent series, but BOOM evaluates on individual series rather than multi-dataset configurations, limiting the diversity of evaluation scenarios.
+
+\textbf{Approach:} Design a \emph{resolution-first} benchmark that maximizes the number of statistically independent evaluation sources within a fixed curation budget. The key insight is that independence comes from \emph{data-generating processes}, not raw dataset count. Strategy: (1)~Identify the minimum number of independent sources needed to achieve a target resolution (e.g., ratio $\leq 1.0$) using Vernier's MDE formula solved for $G$; (2)~Curate datasets that maximize inter-source independence by sampling from diverse domains (energy, weather, finance, healthcare, transportation, IoT) with verified non-overlapping data-generating processes; (3)~Within each source, create multiple evaluation configurations (horizons, frequencies, context lengths) that add statistical power without inflating independence; (4)~Pre-register the benchmark's resolution before accepting any submissions, ensuring the board never displays finer distinctions than it can support. Additionally, employ \emph{synthetic augmentation}: use validated time-series simulators (from domain-specific models) to generate independent synthetic datasets with known ground-truth properties, expanding the effective source count beyond what natural data provides.
+
+\textbf{Feasibility:} Moderate-to-high. The statistical framework (MDE formula, CR2 estimator) is already implemented in Vernier. The main challenge is the curation cost of truly independent datasets. Synthetic augmentation partially addresses this but introduces simulator fidelity concerns---synthetic series must be validated against real-world statistical properties to count as independent sources. A realistic target is 200--500 independent sources (combining 100+ natural datasets with 100--400 validated synthetic sources), which Vernier's formula suggests would achieve ratio $\leq 1.5$ for typical effect sizes.
+
+\subsection{Direction 2: Vernier for Continual Learning Evaluation of Time-Series Models}
+\textbf{Gap:} Current TSFM leaderboards evaluate models on a fixed snapshot of test data, but real-world deployment involves \emph{continual domain shift}---the data distribution evolves over time (new operating conditions, seasonal changes, concept drift). Our Review~\#152 (PACT) showed that domain-incremental adaptation of frozen TSFMs can maintain high performance under sequential condition changes, but the evaluation used fixed metrics (AMF1, relative forgetting) without resolution analysis. It is unknown whether the performance differences reported in continual learning evaluations of TSFMs are within measurement noise, particularly when test sets are small (e.g., 5\% calibration data per condition in PACT).
+
+\textbf{Approach:} Extend Vernier to continual learning evaluation by defining \emph{temporal resolution}: the minimum performance difference that can be detected across sequential adaptation stages. For each condition $D_d$ in a domain-incremental stream, compute the MDE between the adapted model and baseline using the per-dataset CR2 framework, treating each evaluation window within condition $D_d$ as a cluster. Report the resolution at each stage, ensuring that claimed improvements from adaptation (e.g., PACT's +11.15 AMF1 on FD) exceed the temporal MDE. Additionally, test for \emph{adaptation-dependent pool effects}: does the order in which conditions arrive affect the final ranking of adaptation methods? This is analogous to Vernier's bystander test but applied to the temporal dimension---checking whether the same set of adaptation methods ranks differently under different condition orderings.
+
+\textbf{Feasibility:} High. Vernier's existing framework (CR2, Holm correction, bystander test) applies directly---the ``datasets'' become ``evaluation windows within each condition,'' and the ``leaderboard updates'' become ``sequential condition arrivals.'' The main challenge is that continual learning evaluations typically have fewer independent evaluation windows per condition than standard benchmarks have datasets, potentially making resolution even coarser. PACT's experiments (4--9 conditions per stream) provide a natural testbed.
+
+\subsection{Direction 3: Leaderboard-Calibrated Model Selection for Production Deployment}
+\textbf{Gap:} Despite Vernier showing that most leaderboard rankings are noise, practitioners must still choose a TSFM for deployment. The paper's recommendation---report confidence tiers---helps, but tiers containing 3--17 models do not resolve the selection problem. Within a tier, all models are statistically indistinguishable on the benchmark, yet they may differ substantially on a practitioner's specific deployment domain. No framework exists for combining leaderboard tier information with domain-specific evidence to make calibrated model selection decisions.
+
+\textbf{Approach:} Develop a \emph{two-stage selection framework}: (1)~\emph{Tier filtering}: use Vernier to identify the leading tier on the most relevant leaderboard, eliminating models that are statistically worse than the leader; (2)~\emph{Domain-specific evaluation}: run all tier members on a small domain-specific holdout set (e.g., 50--100 series from the deployment domain) and apply Vernier's CR2 test to determine whether any model separates within this domain. The key insight is that domain-specific evaluation can achieve higher resolution than general benchmarks because (a)~the domain is narrower, reducing variance, and (b)~individual series within a domain can serve as independent sources (as BOOM demonstrates with 2,554 series). Additionally, incorporate the history length analysis: for each tier member, test sensitivity to history length on the deployment domain, eliminating models whose performance degrades substantially under the actual history lengths available in production. This creates a principled pipeline: leaderboard tiers for coarse filtering, domain-specific Vernier for fine selection, and history-length robustness for deployment safety.
+
+\textbf{Feasibility:} High. All components (tier identification, domain-specific CR2 testing, history length sensitivity) are already implemented in Vernier or straightforward extensions. The main cost is running tier members on domain-specific data, which is modest (typically 5--15 models in the leading tier, each requiring one forward pass per series). The framework could be released as a ``Vernier-Select'' extension, providing practitioners with a statistically principled model selection workflow that acknowledges leaderboard limitations rather than ignoring them.
+
+\section{Conclusion}
+Sikder and Pillutla introduce Vernier, an open-source resolution analysis tool that reveals a systematic overprecision crisis in time-series forecasting leaderboards: five of six analyzed boards display 3.6--19$\times$ more precision than their evaluation data supports, with 0 of 9 neighboring top-10 pairs separating after multiple-testing correction on most boards. Only BOOM (2,554 independent series) achieves sub-1 resolution. The findings extend beyond resolution: pool-dependent ranking rules cause 43 untouched top-10 reversals across 226 updates, and undisclosed evaluation settings (history length) shift model performance by up to 15.3\%---comparable to the entire top-10 spread. The practical implications are profound for time-series foundation model research: reported rankings on GIFT-Eval, fev-bench, Chronos Benchmark~II, and TIME do not constitute statistical evidence of model superiority. The central recommendations---adopt pool-independent rules, report confidence tiers, and disclose evaluation settings---provide a path toward leaderboards that measure what they claim to measure, transforming time-series forecasting evaluation from a precision illusion into a calibrated measurement instrument.
+
+\begin{thebibliography}{1}
+\bibitem{sikder2026vernier}
+A.~Sikder and S.~Pillutla,
+``What a Forecasting Leaderboard Can Establish: Resolution Reporting for Zero-Shot Time-Series Models,''
+\textit{arXiv preprint arXiv:2611.31619}, 2026.
+\end{thebibliography}
+
+\end{document}
