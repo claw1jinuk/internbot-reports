@@ -1,0 +1,111 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: More Informed Teachers, Less Reliable Supervision ---\\An Empirical Analysis of Privileged On-Policy Distillation\\for Retrieval-Augmented Generation}
+\author{Auto-generated Report}
+\date{December 1, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+On-policy distillation (OPD) trains a student model by having a teacher score the student's own generated responses, computing token-level advantages as log-probability differences. \emph{Privileged} OPD additionally provides the teacher with gold answers or supporting evidence, under the natural expectation that more information yields better supervision. Huang et al.~\cite{huang2026privileged} uncover a counterintuitive phenomenon: a more informed teacher can produce \emph{less} useful OPD supervision. The critical distinction from supervised fine-tuning (SFT) is that OPD updates the \emph{student's sampled tokens} rather than the teacher's answer---so even when the teacher correctly identifies a rollout containing the right answer, the token-level credit assignment on that rollout may be incompatible with learning.
+
+Across three complete development sets and three random seeds, adding gold evidence to the teacher does not reliably improve OPD. On HotpotQA specifically, privilege \textbf{reduces F1 by 2.05 points} and EM by 2.12 points under otherwise matched conditions ($69.33 \pm 0.33 \rightarrow 67.28 \pm 0.29$). The paper explains this reversal through a sequential chain of three requirements---\emph{reachability}, \emph{projection}, and \emph{compatibility}---that must all be satisfied for privileged teacher information to actually help the student. When any link in this chain breaks, more teacher knowledge translates to worse student updates.
+
+\subsection{Method}
+\textbf{OPD formulation.} The RAG student $\pi_S$ generates a response $\hat{y}$ from input $x = (q, D)$, where $q$ is the question and $D = \{d_1, \ldots, d_k\}$ are retrieved documents. The teacher $\pi_T$ scores tokens under privilege $z$ (gold answers, gold evidence, or both). The OPD loss is:
+\[
+  \mathcal{L}(u, w) = -\sum_t \mathrm{sg}(w_t) \cdot \log \pi_S(u_t \mid x, u_{<t}),
+\]
+where $\mathrm{sg}(\cdot)$ is the stop-gradient operator and the per-token advantage is:
+\[
+  A_t(z) = \log \pi_T(\hat{y}_t \mid x, z, \hat{y}_{<t}) - \log \pi_S(\hat{y}_t \mid x, \hat{y}_{<t}),
+\]
+clipped to $[-c, c]$. For standard OPD, $(u, w) = (\hat{y}, \mathrm{clip}_{[-c,c]}\, A(z))$; for SFT, $(u, w) = (a, \mathbf{1})$ with uniform weights on the reference answer.
+
+\textbf{Three teacher variants.} (1)~\emph{Answer-only}: receives only the reference answer $a$ as privilege; (2)~\emph{Evidence-and-answer}: receives all annotated supporting documents plus the answer; (3)~\emph{Visible-evidence}: receives only supporting documents already present in the student's retrieved context. All comparisons hold the student and its retrieved context constant.
+
+\textbf{Reachability-projection-compatibility framework.} The authors identify three sequential requirements:
+
+\emph{Reachability}: The student's rollouts must contain the correct answer. At 32 generated tokens, only 41.1\% of rollouts achieve exact extraction of the gold answer (71.4\% produce a valid but potentially non-matching candidate). Even at 128 tokens, exact reachability rises to only 47.3\%.
+
+\emph{Projection}: Even when a rollout contains a correct answer, the system must extract it. The gap between valid extraction (71.4\%) and exact-match extraction (41.1\%) at 32 tokens represents ``projection loss''---correct content that the normalization pipeline fails to recover.
+
+\emph{Compatibility}: Even when the teacher correctly selects a response containing the right answer, the token-level weights may be harmful. Among 472 teacher-selected correct responses, \textbf{57.63\% received negative net weight on the answer span}, and \textbf{78.18\% received negative weight on the complete rollout}. Furthermore, 89.42\% of all negative weight lies \emph{outside} the answer span---the teacher penalizes reasoning and explanation tokens even when the answer itself is correct.
+
+\textbf{Gradient alignment analysis.} The authors define gradient alignment (GA) between OPD and SFT as $\mathrm{GA} = \cos(\nabla\mathcal{L}_{\mathrm{OPD}}, \nabla\mathcal{L}_{\mathrm{SFT}})$, computed on LoRA parameters across all transformer layers. When the answer sequence scored by OPD is matched to the SFT answer sequence, \textbf{93.8--99.3\%} of the layer-wise gradient-coherence gap is closed across 36--37 of 37 transformer layers---demonstrating that the supervised sequence, not the teacher's knowledge, determines whether privilege yields useful updates.
+
+\textbf{ASA-OPD (Answer-Space Anchoring On-Policy Distillation).} The proposed intervention has two steps. \emph{Answer-space projection}: extract and normalize answers from student rollouts, projecting the scored sequence into the answer space (limited to 12 tokens):
+\[
+  u = \begin{cases} \mathrm{norm}(g(\hat{y})) & \text{if valid extraction} \\ \mathrm{norm}(a) & \text{otherwise} \end{cases}
+\]
+\emph{Dual-teacher gating}: the answer-only teacher acts as an anchor. A token receives the evidence-teacher advantage only when both teachers assign positive advantage:
+\[
+  m_t = \mathbb{I}[A^u_{\mathrm{evid}}(t) > 0 \;\wedge\; A^u_{\mathrm{ans}}(t) > 0],
+\]
+yielding the ASA-OPD loss:
+\[
+  \mathcal{L}_{\mathrm{ASA}} = -\sum_t \mathrm{sg}(m_t \cdot A^u_{\mathrm{evid}}(t)) \cdot \log \pi_S(u_t \mid x, u_{<t}).
+\]
+
+\textbf{Experimental setup.} Qwen3-14B with LoRA adaptation serves as both student and teacher across four QA benchmarks: HotpotQA (multi-hop, open-answer), 2WikiMultiHopQA (multi-hop, open-answer), MuSiQue (multi-hop, open-answer), and QASC (closed-answer). Two retriever types are tested: Qwen (dense) and BM25 (sparse). Sampling uses temperature 1.0, top-$p$ 0.95, top-$k$ 20, with 8 rollouts per prompt. All results are three-seed means with standard deviations.
+
+\subsection{Results}
+\begin{itemize}
+  \item \textbf{Privilege hurts on open-answer tasks:} On HotpotQA (full dev, 3-seed mean), the evidence-and-answer teacher achieves $67.28 \pm 0.29$ F1 / $53.13 \pm 0.57$ EM, while the answer-only teacher achieves $69.33 \pm 0.33$ F1 / $55.25 \pm 0.66$ EM---a \textbf{$-$2.05 F1} and \textbf{$-$2.12 EM} penalty from privilege. On MuSiQue, privilege costs $-$2.72 F1. On 2WikiMultiHopQA, the difference is negligible (+0.13 F1). Only QASC (closed-answer) shows consistent benefit from privilege (${\sim}$+3.76 F1), where answer options exist directly in the corpus.
+  \item \textbf{Incompatible credit assignment:} Among 472 teacher-selected correct responses, \textbf{57.63\%} receive negative net weight on the answer span, and \textbf{78.18\%} on the full rollout. The evidence-and-answer teacher selects correct responses more often (60.4\% vs.\ 56.1\% random baseline, bootstrap CI: [1.79, 6.65]), but this better selection does \emph{not} translate to better token-level credit---the teacher correctly identifies \emph{which} rollout is good but assigns harmful \emph{how-to-improve} signals.
+  \item \textbf{Gradient coherence:} Matching the scored answer sequence between OPD and SFT closes 93.8--99.3\% of the gradient-coherence gap, confirming that the supervised sequence---not teacher knowledge---determines update quality. Answer-only OPD shows GA = +0.087 while evidence OPD shows GA = $-$0.031 on 2WikiMultiHopQA, illustrating directional opposition.
+  \item \textbf{Reward rescaling is insufficient:} Standardizing advantages adds +4.7 F1 to answer-only OPD (49.91 $\rightarrow$ 53.99 on HotpotQA diagnostic) but does not close the gap between teacher types. The evidence-and-answer teacher improves from 33.28 to only 38.93 F1 under standardization---still 15 points below the answer-only teacher.
+  \item \textbf{ASA-OPD targets the active bottleneck:} On QASC-BM25, ASA-OPD dramatically improves from 8.80 F1 (full-evidence OPD) to \textbf{69.88 F1}---an 8$\times$ improvement---because answer-space projection directly addresses the projection bottleneck dominant in closed-answer tasks. On HotpotQA-Qwen, ASA-OPD achieves 62.89 F1, trailing full-evidence OPD (66.02) because the compatibility bottleneck dominates there. The intervention helps \emph{only when it targets the active bottleneck} in the reachability-projection-compatibility chain.
+  \item \textbf{Answer-aware selection matters:} Answer-aware selection (choosing rollouts containing the correct answer) outperforms rate-matched random selection by +14.21 F1 on HotpotQA and +14.62 F1 on 2WikiMultiHopQA, confirming that \emph{which} rollout is selected matters far more than the \emph{rate} of correct selection.
+\end{itemize}
+
+\subsection{Limitations}
+The study focuses specifically on sampled-token OPD rather than all sequence-level or full-vocabulary distillation objectives; other distillation formulations (e.g., full-distribution matching) may exhibit different dynamics. Only Qwen3-14B is used as the base model; broader model families and scales have not been tested. The four QA benchmarks are all extractive or semi-extractive; applicability to long-form generation, open-corpus retrieval, and multilingual settings is untested. The reachability analysis at 32 tokens (41.1\% exact extraction) may not reflect settings with longer generation budgets, though extending to 128 tokens yielded only modest improvement (47.3\%). ASA-OPD is not universally beneficial---it helps only when it targets the active bottleneck, and can underperform full-evidence OPD when the compatibility rather than projection bottleneck dominates. The LoRA training details (rank, learning rate) and clipping parameter $c$ are not fully specified. The authors note that learned answer projections and adaptive compatibility estimators may further generalize the interventions.
+
+\subsection{Relevance to My Research}
+This paper is directly relevant to \emph{reinforcement learning} (Topic~2) through its analysis of token-level credit assignment in policy distillation and connects to \emph{continual learning for LLM agents} (Topic~3) through implications for how teacher knowledge is transferred across training stages. The reachability-projection-compatibility framework provides a principled diagnostic for understanding when privileged distillation fails---a critical insight given our prior reviews of OPD methods (CSPD, Review~\#155; Filter-Then-Reweight; ReNIO; Pass-the-Baton) which assumed that more teacher knowledge monotonically improves student learning. The finding that 57.63\% of correctly-selected answer spans receive negative net weight reveals a fundamental tension in OPD: the teacher's \emph{selection} ability (which rollout is correct) and its \emph{scoring} ability (how to weight tokens within that rollout) are decoupled, and improving one can degrade the other. This connects to Criteria Exposure (Review~\#148), which showed verifier overfitting via Goodhart's Law in embodied self-improvement---both papers demonstrate that more sophisticated evaluation signals can paradoxically worsen training. The gradient-coherence analysis (93.8--99.3\% gap closure from sequence matching) suggests that for OPD-based methods, the \emph{format} of what is being scored matters more than the \emph{quality} of the scoring---a finding that directly impacts the design of RL post-training pipelines for RAG systems.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Compatibility-Aware Advantage Estimation for RL Post-Training}
+\textbf{Gap:} The paper demonstrates that token-level advantages from privileged teachers are incompatible with learning in 57.63\% of correct responses, but the proposed ASA-OPD intervention is a binary gate that discards all information when the two teachers disagree. This loses the \emph{magnitude} of the teacher's signal and cannot handle cases where one teacher is partially right---it either fully trusts or fully ignores the evidence-teacher's advantage. More fundamentally, the paper diagnoses the compatibility problem but does not provide a general solution: the dual-teacher gating requires access to two teacher configurations, and the binary agreement criterion is a heuristic rather than an optimized threshold.
+
+\textbf{Approach:} Develop a \emph{learned compatibility estimator} $C_\phi(x, \hat{y}, t)$ that predicts, for each token position $t$ in a student rollout $\hat{y}$, whether the teacher's advantage $A_t(z)$ is compatible with the SFT gradient direction. Train $C_\phi$ using the gradient alignment (GA) metric as supervision: for a training set of (query, rollout, teacher-advantage) tuples, compute the per-token GA between the OPD gradient and the SFT gradient, and train $C_\phi$ to predict $\mathrm{sign}(\mathrm{GA}_t)$. At deployment, the compatibility estimator soft-gates the advantage: $w_t = C_\phi(x, \hat{y}, t) \cdot A_t(z)$, allowing partial use of the teacher signal where it is compatible and suppression where it is not. Unlike ASA-OPD, this approach (1)~requires only a single teacher, (2)~preserves advantage magnitudes, and (3)~can be fine-grained (per-token soft gating rather than binary). The estimator can be a lightweight transformer head (2--3 layers) operating on the same hidden states as the student, adding minimal overhead.
+
+\textbf{Feasibility:} High. The GA supervision signal is already computed in the paper's analysis pipeline, and the estimator is a standard binary classification head. The main challenge is generalization: the estimator must transfer across questions and rollout distributions, which requires training on a diverse set of (query, rollout) pairs. A practical starting point is to train $C_\phi$ on the same datasets used in the paper (HotpotQA, 2Wiki, MuSiQue, QASC) and evaluate cross-dataset transfer. The 93.8--99.3\% GA gap closure from sequence matching suggests that compatibility is highly predictable from the scored sequence alone, making the estimator likely to be accurate.
+
+\subsection{Direction 2: Reachability-Aware Rollout Generation for OPD}
+\textbf{Gap:} The paper shows that reachability---whether the student's rollouts contain the correct answer---is a fundamental bottleneck: only 41.1\% of 32-token rollouts achieve exact extraction of the gold answer. Extending to 128 tokens improves this to only 47.3\%, with negligible downstream F1 improvement (58.8\% $\rightarrow$ 59.3\%). Current OPD methods generate rollouts from the student's unconditional policy, which may waste compute producing rollouts that never reach the correct answer. The paper identifies this bottleneck but does not propose methods to improve reachability without changing the student's policy.
+
+\textbf{Approach:} Introduce a \emph{reachability-guided sampling} strategy that biases rollout generation toward answer-containing responses without modifying the student's weights. The key idea: use the teacher's knowledge of the gold answer to construct a \emph{soft constraint} on the student's sampling distribution. At each token position during rollout generation, compute the KL divergence between the student's next-token distribution and a target distribution that assigns higher probability to tokens appearing in the gold answer. Apply this as a lightweight guidance signal (classifier-free guidance style): $\log p_{\mathrm{guided}}(y_t) = (1-\lambda)\log \pi_S(y_t) + \lambda \log p_{\mathrm{target}}(y_t)$, where $\lambda$ is small enough to keep rollouts ``on-policy'' while substantially increasing reachability. Crucially, the OPD loss is still computed using the \emph{student's unguided} log-probabilities, so the gradient remains a valid policy gradient---the guidance affects only which rollouts are generated, not how they are scored. This decouples the sampling distribution (which benefits from teacher knowledge) from the scoring distribution (which must remain on-policy).
+
+\textbf{Feasibility:} Moderate. The guided sampling adds modest inference cost (computing the target distribution at each step). The main risk is that even small guidance may push rollouts off the student's distribution enough to introduce off-policy bias. A mitigation is importance-weight correction: weight each rollout by $\pi_S(\hat{y})/p_{\mathrm{guided}}(\hat{y})$ in the OPD loss. The paper's finding that reachability is the active bottleneck on some datasets (41.1\% exact extraction) suggests that even modest reachability improvements could yield substantial gains, particularly when combined with the compatibility analysis to ensure that newly reachable rollouts receive compatible credit.
+
+\subsection{Direction 3: Privileged Distillation Diagnostics for Multi-Step Agent Training}
+\textbf{Gap:} The reachability-projection-compatibility framework is developed for single-turn RAG (question $\rightarrow$ retrieve $\rightarrow$ answer), but the same fundamental tension---privileged teacher knowledge producing incompatible token-level credit---should arise in multi-step agent training (tool use, web navigation, code debugging). In agent settings, the teacher may have access to privileged information about the environment (ground-truth API responses, correct tool sequences, oracle navigation paths), and existing agent RL methods (RAGEN-2, ABSeeker, SEED from our prior reviews) use this privileged information without diagnosing whether the resulting credit assignment is compatible with learning. The ``57.63\% negative weight on correct spans'' finding may be even more severe in agent settings where trajectories are longer and credit must be assigned across dozens of action steps.
+
+\textbf{Approach:} Extend the reachability-projection-compatibility framework to multi-step agent trajectories by defining each concept at the trajectory level. \emph{Trajectory reachability}: what fraction of student-generated trajectories contain the correct final answer or achieve the goal state? \emph{Action projection}: given a trajectory that reaches the goal, can the scoring system identify which actions were critical vs.\ incidental? \emph{Step compatibility}: for each action step, does the teacher's advantage align with the direction that would improve the student's policy? Apply the gradient alignment analysis to agent RL training: compute per-step GA between the privileged teacher's advantage and the SFT direction (behavior cloning on expert trajectories), identifying which trajectory positions suffer from incompatible credit. This creates a diagnostic toolkit---``Vernier for agent RL''---that quantifies whether privileged teacher information is actually helping at each training step, enabling practitioners to identify and address the specific bottleneck (reachability, projection, or compatibility) that limits their agent's learning.
+
+\textbf{Feasibility:} High. The GA metric and reachability analysis transfer directly to agent settings---``rollouts'' become ``trajectories'' and ``answer tokens'' become ``critical action tokens.'' The main challenge is defining ``projection'' for agent trajectories: unlike QA where the answer is a short span, the ``correct action'' at each step may depend on the full trajectory context. A practical starting point is structured agent tasks (e.g., tool-use with discrete action spaces) where critical actions are identifiable. Our prior reviews of RLVB (Review~\#156, which showed that evidence-gathering patience matters more than belief accuracy) and TT-RSI (Review~\#157, which identified fix/break dynamics in sequential refinement) provide natural testbeds where privileged teacher information is available and the compatibility question is directly relevant.
+
+\section{Conclusion}
+Huang et al.\ uncover a counterintuitive phenomenon in on-policy distillation for RAG: giving the teacher more information---gold evidence and reference answers---does not reliably improve student training, and on HotpotQA reduces F1 by 2.05 points. The reachability-projection-compatibility framework explains this reversal: even when the privileged teacher correctly selects rollouts containing the right answer (60.4\% vs.\ 56.1\% baseline), 57.63\% of those correct answer spans receive negative net weight, and 78.18\% of full rollouts receive negative weight overall. The gradient alignment analysis reveals that matching the scored answer sequence between OPD and SFT closes 93.8--99.3\% of the coherence gap across nearly all transformer layers, demonstrating that the \emph{supervised sequence}---not teacher knowledge---determines whether privilege yields useful updates. The proposed ASA-OPD intervention, which uses answer-space projection and dual-teacher gating, achieves dramatic improvements where the projection bottleneck dominates (8.80 $\rightarrow$ 69.88 F1 on QASC-BM25) but provides no universal fix---it helps only when targeting the active bottleneck. The central message is both practical and theoretical: in OPD, more informed teachers are not automatically better teachers, because the token-level credit assignment mechanism can convert superior knowledge into inferior supervision.
+
+\begin{thebibliography}{1}
+\bibitem{huang2026privileged}
+S.~Huang, C.~Hu, Z.~Jin, J.~Li, C.~Yuan, T.~Men, S.~He, and J.~Zhao,
+``More Informed Teachers, Less Reliable Supervision: An Empirical Analysis of Privileged On-Policy Distillation for Retrieval-Augmented Generation,''
+\textit{arXiv preprint arXiv:2611.36826}, 2026.
+\end{thebibliography}
+
+\end{document}
