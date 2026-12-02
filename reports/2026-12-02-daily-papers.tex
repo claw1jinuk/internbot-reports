@@ -1,0 +1,99 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: LoopTitan ---\\What Does Parameter Revisit Buy a Mixture-of-Experts?}
+\author{Auto-generated Report}
+\date{December 2, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Recent work on looped (weight-tied) Mixture-of-Experts (MoE) models has shown impressive results, with methods such as SMELT, LoopMoE, Dreamer, Foil, LatentLoop, MoEUT, Expert Tying, and GLM-5.4 all reporting gains from parameter revisiting---running input through the same set of layers multiple times. However, transitioning from a standard MoE to a looped MoE changes \emph{multiple} design axes simultaneously: network shape (depth vs.\ width), expert layout (uniform vs.\ non-uniform expert counts), residual scaling factors, and optimizer choice. Tian et al.~\cite{tian2026looptitan} ask a fundamental question: \emph{how much of the looped MoE's advantage comes from parameter revisiting itself, versus these confounding design choices?}
+
+The answer is striking: parameter revisit contributes almost nothing. At the 1.3B scale with AdamW, the revisit-specific contribution is \textbf{+0.7 $\pm$ 1.07 mBPB}---slightly \emph{harmful} and within noise. At the 3.0B scale with Muon, it is $-$1.3 mBPB, the only configuration where revisit shows a meaningful (but still modest) benefit. The paper demonstrates that 90.2\% of the gain from looped recipes is captured by a non-looped deeper MoE at matched compute, stored parameters, and KV cache budget.
+
+\subsection{Method}
+\textbf{Five-step decomposition.} The paper isolates the effect of parameter revisiting by decomposing the transformation from a standard MoE-12 baseline into a looped MoE through five sequential, cumulative steps, with all configurations budget-matched within 5\% on stored parameters, FLOPs, and KV cache:
+
+\begin{enumerate}
+  \item \textbf{Shape change}: 12 layers $\rightarrow$ 18 layers, width 1280 $\rightarrow$ 1056, attention heads 10$\times$128 $\rightarrow$ 12$\times$88, experts 64 $\rightarrow$ 58 per layer. This creates MoE-18---a deeper, narrower architecture at matched compute.
+  \item \textbf{Finer experts}: Expert width 432 $\rightarrow$ 384, refining granularity while maintaining total expert capacity.
+  \item \textbf{Expert layout}: Uniform expert counts $\rightarrow$ non-uniform outer/middle/outer distribution (88/44/88 experts), allocating more capacity to boundary layers.
+  \item \textbf{Residual scaling}: Apply scale factor $\alpha = 1/2$ to middle layers, a technique commonly used in looped architectures to stabilize training.
+  \item \textbf{Parameter revisit}: Replace 12 independent middle layers with 6 layers looped twice, creating the final 3+6$\times$2+3 looped MoE structure.
+\end{enumerate}
+
+The key insight is that Steps~1--4 constitute ``non-revisit'' changes that can be evaluated independently before introducing the actual loop in Step~5. By measuring loss at each step, the paper attributes the total gain to three categories: \emph{shape change} (Step~1--2), \emph{layout + residual scaling} (Steps~3--4), and \emph{revisit} (Step~5).
+
+\textbf{Proposition 1: Residual scaling as an optimizer setting.} The paper proves that for $\alpha > 0$, training with either tuple produces the same network function after every update:
+\[
+  (\alpha;\; W_0,\; \eta_t,\; \lambda) \;\Longleftrightarrow\; (1;\; \alpha W_0,\; \alpha\eta_t,\; \lambda/\alpha),
+\]
+where each tuple lists a layer's residual scale and its output projections' initial value, learning rate, and decoupled weight-decay coefficient. The residual stream update is $h \leftarrow h + \alpha \cdot \mathrm{Attn}(\mathrm{Norm}(h))$ and $h \leftarrow h + \alpha \cdot \mathrm{MoE}(\mathrm{Norm}(h))$. This equivalence holds under Muon within normalization bounds and under AdamW when replacing $\epsilon$ with $\epsilon/\alpha$. The implication is that residual scaling is \emph{not} a genuinely distinct architectural choice---it can be absorbed into optimizer hyperparameters.
+
+\textbf{LoopTitan-Base.} The paper's primary practical contribution is LoopTitan-Base: simply MoE-18 (no loop, no residual scaling) trained with the Muon optimizer at learning rate $1.7 \times 10^{-3}$. This non-looped configuration matches or exceeds looped recipes by leveraging the shape change (the dominant factor) and the stronger optimizer without any parameter sharing complexity.
+
+\textbf{LoopTitan framework.} Beyond the analytical contribution, the paper provides a unified infrastructure implementing 9 published looped MoE recipes as configurations within a single codebase, with budget verification and a standardized training harness. 17 pretrained models are released.
+
+\textbf{Experimental setup.} All models are trained on the DCLM-baseline dataset with the Qwen3 tokenizer. The 1.3B scale uses ${\sim}$0.2B active parameters (${\sim}$203.5M stored parameters), trained at 5B, 10B, and 20B tokens. The 3.0B scale uses ${\sim}$0.5B active parameters, trained at 12B and 24B tokens. Two optimizers are compared: AdamW (lr $1.2 \times 10^{-3}$) and Muon (lr $1.7 \times 10^{-3}$). Statistical significance uses two-standard-error thresholds: $\pm$2.1 mBPB (AdamW, one seed) and $\pm$1.0 mBPB (Muon, three seeds).
+
+\subsection{Results}
+\begin{itemize}
+  \item \textbf{Shape change dominates:} At 1.3B scale with 5B tokens, shape change contributes $-$4.5 mBPB (AdamW) or $-$3.0 mBPB (Muon)---by far the largest component. At 3.0B/12B, shape contributes $-$6.0 mBPB (AdamW) and $-$3.8 mBPB (Muon). Shape is consistently the primary driver of improvement across all configurations.
+  \item \textbf{Revisit contributes negligibly:} At 1.3B/5B, the revisit-specific component is \textbf{+0.7 $\pm$ 1.07 mBPB} (AdamW, slightly harmful) and \textbf{+0.6 $\pm$ 0.50 mBPB} (Muon, also slightly harmful). At 1.3B/20B, revisit is +1.0 mBPB (AdamW) and $-$0.4 mBPB (Muon)---still near zero. At 3.0B/12B, revisit is +0.3 mBPB (AdamW) and $-$1.3 mBPB (Muon). The only configuration showing a meaningful revisit benefit is 3.0B/Muon ($-$1.3 mBPB), but this is modest relative to the total $-$5.3 mBPB gain.
+  \item \textbf{Layout + residual scaling is inconsistent:} This component ranges from $-$3.0 mBPB (helpful, 1.3B/20B/AdamW) to +0.8 mBPB (harmful, 1.3B/10B/Muon and 3.0B/24B/AdamW), with no consistent benefit across configurations.
+  \item \textbf{90.2\% of looped gain captured without looping:} One extra visit gains 11.5 mBPB over baseline, while the deeper non-revisit control captures 10.4 mBPB---\textbf{90.2\%} of the looped MoE's gain---under Muon. The remaining 1.1 mBPB revisit-specific contribution is within noise for most configurations.
+  \item \textbf{Muon as the dominant optimizer factor:} Switching from AdamW to Muon provides a 23.6 mBPB improvement---\textbf{3.7$\times$} larger than the entire looped recipe's contribution. The optimizer choice overwhelms all architectural decisions.
+  \item \textbf{Total gains:} The full decomposition achieves $-$6.3 mBPB (1.3B/5B/AdamW) to $-$9.2 mBPB (1.3B/10B/AdamW) total improvement over baseline. At 3.0B/12B: $-$7.4 mBPB (AdamW) and $-$5.3 mBPB (Muon). But nearly all of this comes from shape and optimizer, not revisiting.
+  \item \textbf{Three-seed standard deviations:} 1.31 mBPB (AdamW) and 0.62 mBPB (Muon), establishing that most revisit effects are within experimental noise.
+\end{itemize}
+
+\subsection{Limitations}
+The study has several limitations acknowledged by the authors. First, \textbf{scale constraints}: experiments are limited to 1.3B and 3.0B stored parameters; whether the findings hold at larger scales (e.g., 70B+) remains open. Second, \textbf{single dataset}: all evaluation uses DCLM-baseline for pretraining loss; no downstream task benchmarks (MMLU, HellaSwag, etc.)\ are reported, leaving open whether revisit might provide benefits visible only in downstream evaluation. Third, \textbf{limited seed counts}: some AdamW configurations use only one seed, with significance established via the more reliable three-seed Muon experiments. Fourth, \textbf{training horizon}: the maximum training is 24B tokens at 3.0B scale, far shorter than production training runs; whether revisit effects emerge at longer horizons is untested. Fifth, \textbf{no exploration of when revisit might help}: the paper establishes that revisit buys little under matched budgets but does not investigate settings (e.g., extreme parameter compression, inference-time looping beyond training) where revisit could become genuinely beneficial. Sixth, the proposition about residual scaling equivalence assumes specific optimizer conditions (epsilon replacement for AdamW, normalization bounds for Muon) that may not hold in all practical configurations.
+
+\subsection{Relevance to My Research}
+This paper is directly relevant to \emph{LLM efficiency} (Topic~1) through its rigorous analysis of when architectural complexity (looping/parameter sharing) is justified versus when simpler alternatives (deeper non-looped MoE with better optimizers) achieve equivalent results. The finding that 90.2\% of looped MoE gains come from shape change rather than revisiting challenges the premise of several architectures we have reviewed: LatentLoop (Review~\#131), Looped Uniform Diffusion Language Models (Review~\#136), Recurrent Looped Transformer (Review~\#123), LoopFill (Review~\#151), and MoTA (\#70 today, not reviewed). These works attributed their gains to weight-tying/looping, but LoopTitan suggests the gains may actually stem from the deeper, narrower architectures that looping enables under a fixed parameter budget. The Proposition~1 result---that residual scaling is an optimizer setting, not an architectural choice---has implications for how we evaluate any architecture that uses scaling factors (including our reviewed cmHC, Review~\#154, which uses geometric contraction on stream mixing). The practical recommendation (LoopTitan-Base: standard deep MoE + Muon) provides a strong baseline against which future looped architectures should be compared, and the unified framework with 17 pretrained models enables direct, fair comparisons. The 23.6 mBPB Muon advantage (3.7$\times$ the looped recipe) also highlights that optimizer innovation may be a more impactful efficiency lever than architectural innovation---a finding relevant to our broader interest in inference optimization and efficient training.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Revisit Benefits Under Extreme Parameter Compression}
+\textbf{Gap:} LoopTitan establishes that parameter revisit buys little at 1.3B--3.0B scales under matched budgets, but does not test extreme compression regimes where the stored parameter budget is severely constrained (e.g., $<$100M stored parameters for a model with 0.2B active parameters). In such regimes, looping may be the \emph{only} way to increase effective depth without exceeding the parameter budget, and the shape-change alternative (deeper non-looped) may be impossible within the budget constraint. The paper's matched-budget protocol constrains stored parameters within 5\%, but at extreme compression this 5\% slack vanishes and looping becomes a genuine architectural necessity rather than a convenience.
+
+\textbf{Approach:} Extend the five-step decomposition to a series of progressively tighter stored-parameter budgets: 200M, 100M, 50M, 25M. At each budget, compare (1)~the widest possible non-looped MoE at the target depth, (2)~a looped MoE that achieves greater effective depth through revisiting, and (3)~a quantized non-looped MoE (e.g., FP4 weights via TRACE, Review~\#120) that fits a deeper architecture within the budget. This creates a three-way comparison between depth-via-looping, depth-via-quantization, and width-at-fixed-depth, testing whether there is a crossover point below which parameter revisit becomes genuinely beneficial. The experimental infrastructure is available via the LoopTitan framework with its 9 implemented recipes and budget verification tooling.
+
+\textbf{Feasibility:} High. The LoopTitan framework already supports all necessary configurations, and the DCLM-baseline dataset is publicly available. The main cost is training ${\sim}$36 models (4 budgets $\times$ 3 approaches $\times$ 3 seeds), feasible at the sub-1B scale on a small cluster. The key risk is that at very small budgets, all models may be too weak to draw meaningful conclusions about architectural choices.
+
+\subsection{Direction 2: Downstream Task Sensitivity to Revisit}
+\textbf{Gap:} All LoopTitan evaluation uses pretraining loss (BPB) on DCLM-baseline. However, pretraining loss and downstream performance can diverge---a model with slightly higher BPB may exhibit better few-shot reasoning, instruction following, or domain-specific performance if the looped architecture induces beneficial inductive biases (e.g., iterative refinement in multi-hop reasoning). Prior work on looped transformers (Recurrent Looped Transformer, Review~\#123; iso-depth scaling, Review~\#41) has shown that looping can improve reasoning tasks disproportionately relative to perplexity gains. The absence of downstream evaluation in LoopTitan leaves open whether the near-zero revisit effect in BPB masks genuine benefits on specific task families.
+
+\textbf{Approach:} Take the existing LoopTitan pretrained models (17 released) and evaluate them on a comprehensive downstream suite: (1)~standard benchmarks (MMLU, HellaSwag, ARC, WinoGrande), (2)~multi-hop reasoning (HotpotQA, MuSiQue), (3)~mathematical reasoning (GSM8K, MATH), and (4)~code generation (HumanEval, MBPP). For each task family, compare the revisit vs.\ non-revisit variants at matched pretraining loss. The hypothesis is that revisit provides disproportionate benefit on \emph{iterative reasoning} tasks where the looped architecture's implicit ``think multiple times'' structure matches the task's computational demands. Additionally, test whether increasing the number of loop iterations \emph{at inference time} (beyond the training-time loop count) improves performance on reasoning tasks---a form of test-time compute scaling specific to looped architectures.
+
+\textbf{Feasibility:} High. The 17 pretrained models are released, and all downstream benchmarks are standard. The main novelty is the controlled comparison: rather than comparing looped vs.\ non-looped models that differ on multiple axes, we compare the LoopTitan decomposition steps, isolating the downstream effect of revisit specifically. Inference-time loop extension requires careful handling of the KV cache and position encoding, but LoopFill (Review~\#151) and LoopTitan's framework already address these engineering challenges.
+
+\subsection{Direction 3: Optimizer-Architecture Interaction Beyond Muon}
+\textbf{Gap:} LoopTitan's most surprising finding may not be about revisiting at all---it is that Muon provides a 23.6 mBPB improvement, 3.7$\times$ larger than the entire looped recipe's contribution. This suggests that optimizer innovation is a far more impactful efficiency lever than architectural innovation for MoE models. However, the paper tests only two optimizers (AdamW and Muon), and the interaction between optimizer choice and architectural structure (depth, width, expert count, looping) is explored only implicitly through the decomposition. It is unclear whether the ``revisit buys nothing'' conclusion is specific to AdamW/Muon or generalizes to other optimizers (SOAP, Shampoo, Lion, Schedule-Free), and whether certain optimizer-architecture combinations unlock revisit benefits that AdamW and Muon cannot.
+
+\textbf{Approach:} Conduct a systematic optimizer$\times$architecture grid study using the LoopTitan framework. For each of 5 optimizers (AdamW, Muon, SOAP, Shampoo, Lion), run the full five-step decomposition at the 1.3B/10B configuration, attributing gains to shape, layout+scaling, and revisit for each optimizer. This produces a 5$\times$3 attribution matrix revealing whether the revisit column changes sign or magnitude across optimizers. The hypothesis is that optimizers with stronger second-order information (Shampoo, SOAP) may better exploit the shared-parameter structure of looped layers, making revisit genuinely beneficial---while first-order methods (AdamW, Lion) cannot distinguish between ``seeing the same parameters twice'' and ``seeing similar-but-independent parameters once.'' If confirmed, this would reframe the looped MoE debate from ``does revisit help?'' to ``which optimizers can exploit revisit?''
+
+\textbf{Feasibility:} Moderate. The LoopTitan framework handles the architecture side, and all optimizers have public implementations. The main challenge is compute: 5 optimizers $\times$ 5 decomposition steps $\times$ 3 seeds = 75 training runs at 1.3B/10B. At ${\sim}$2 GPU-hours each on A100s, this is ${\sim}$150 GPU-hours---feasible but non-trivial. Hyperparameter tuning across optimizers (each has different learning rate scales) adds complexity. A practical starting point is to test only Muon vs.\ SOAP vs.\ Shampoo (the three optimizers with second-order information) to establish whether the revisit attribution changes.
+
+\section{Conclusion}
+Tian et al.\ provide a rigorous decomposition showing that parameter revisiting---the core mechanism of looped MoE architectures---contributes almost nothing to their observed gains. Through a carefully matched five-step transformation from standard MoE-12 to looped MoE, the paper demonstrates that \textbf{shape change} (deeper, narrower architecture) accounts for the dominant gain ($-$4.5 to $-$7.6 mBPB), while revisit-specific contributions range from +1.0 mBPB (harmful) to $-$1.3 mBPB (modest benefit), with most configurations within noise. A non-looped deeper MoE captures \textbf{90.2\%} of the looped recipe's total improvement. Proposition~1 further shows that residual scaling---commonly treated as an architectural choice in looped models---is mathematically equivalent to an optimizer hyperparameter change. The practical recommendation is LoopTitan-Base: a standard deep MoE trained with Muon, which matches looped recipes without any parameter sharing complexity. Perhaps most strikingly, the Muon optimizer alone provides 23.6 mBPB improvement---\textbf{3.7$\times$} the entire looped recipe---suggesting that optimizer innovation may be a more impactful efficiency lever than architectural innovation for MoE language models.
+
+\begin{thebibliography}{1}
+\bibitem{tian2026looptitan}
+Z.~Tian, Y.~Lu, X.~Wu, N.~Zou, X.~Hu, G.~Wang, and Q.~Sun,
+``LoopTitan: What Does Parameter Revisit Buy a Mixture-of-Experts?,''
+\textit{arXiv preprint arXiv:2611.34821}, 2026.
+\end{thebibliography}
+
+\end{document}
