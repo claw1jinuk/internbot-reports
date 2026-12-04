@@ -1,0 +1,107 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: MemRSI ---\\Learning Self-Improving Memory Agents\\via Recursive Policy-Harness Evolution}
+\author{Auto-generated Report}
+\date{December 4, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Personal memory agents---systems that maintain and utilize long-term multimodal conversational memory---rely on a fixed ``harness'' (state representation, action space, feedback signals, and optimization procedures) designed in advance and static throughout training. As the memory policy improves, its failure modes shift, but the fixed harness continues to organize interaction and feedback according to its original design, causing training to plateau. Liu et al.~\cite{liu2026memrsi} introduce MemRSI, a framework that enables the memory agent to \emph{diagnose its own failures, revise the harness it learns from, and retain revisions only when they demonstrably improve memory utility}---all without requiring a stronger teacher model.
+
+The key insight is that memory management is a natural domain for recursive self-improvement (RSI), because every memory operation can be linked back to source evidence and evaluated by its downstream effect on question answering. MemRSI co-evolves the policy (the agent's decision function) and the harness (the training infrastructure) together, creating a feedback loop where improvements in one drive improvements in the other. This fills a gap where prior work either trained memory policies with fixed reward structures or required stronger external models to propose improvements.
+
+\subsection{Method}
+\textbf{Multimodal Memory Environment.} MemRSI organizes multimodal experience into a structured \emph{Memory Bank} with three components: the current bank state, the sequence of preceding sessions (history), and atomic multimodal evidence records with source provenance. The bank is maintained through four validated operations: ADD (insert new information), UPDATE (modify existing records with timestamps), DELETE (remove entries), and NOOP (no operation). An executor validates each transaction---checking operation types, layers, and source references---before applying accepted operations to the persistent bank. This validation prevents invalid operations from corrupting memory state, and the source provenance linkage makes downstream failures traceable to specific memory decisions.
+
+\textbf{State-Conditioned GRPO (SC-GRPO).} MemRSI's core RL training method instantiates Group Relative Policy Optimization at the session level with a critical modification: conditioning each rollout group on the same historical memory state. For each session, the historical environment state is built from preceding sessions and includes the current bank. Key properties include:
+\begin{itemize}
+  \item \emph{No separate value network}: GRPO reduces training cost by sampling a group of candidate responses for the same prompt and replacing absolute value estimates with intra-group relative advantages.
+  \item \emph{State conditioning}: The agent's current memory state (conversation history length, evidence sufficiency, task stage) is injected as an explicit condition into optimization.
+  \item \emph{Per-operation credit assignment}: Rather than a single session-level reward, credit is measured by \emph{counterfactual replay}---replaying the transaction without each operation to determine which operations actually changed memory utility.
+\end{itemize}
+
+The reward function combines answer F1 score (weight 0.85)---measuring correctness of downstream QA---with category-balanced answer quality (weight 0.15), plus penalties for truncation, duplicate actions, missing EOS tokens, excessive length, invalid image references, and missing answer entities. A critic supplies an annealed, pessimistic process reward, and a relabeler assigns measured credit to each rollout's bank; together with the task outcome, these form GRPO's composite advantage.
+
+\textbf{Policy-Harness Evolution.} The ``harness'' $H$ encompasses four components open to revision:
+\begin{enumerate}
+  \item $H_{\mathrm{build}}$: How the bank is structured (layers, linking records to source rounds/images)
+  \item $H_{\mathrm{read}}$: How retrieval is performed to compute the training reward
+  \item $H_{\mathrm{reward}}$: How feedback signals are constructed and measured
+  \item $H_{\mathrm{opt}}$: How feedback enters the policy update (advantage computation, regularization)
+\end{enumerate}
+
+Each round of Recursive Policy-Harness Evolution proceeds through four steps:
+\begin{enumerate}
+  \item \textbf{Diagnose}: The manager examines its own memory experience (successes and failures) using environment states, operation histories, and source evidence to identify failure patterns.
+  \item \textbf{Revise}: The manager proposes harness modifications covering any of the four components.
+  \item \textbf{Retrain}: The policy is retrained under the revised harness.
+  \item \textbf{Validate}: The revised policy-harness pair is evaluated under a \emph{fixed} read protocol; it is retained \textbf{only if further learning improves memory utility}. Otherwise, the revision is discarded.
+\end{enumerate}
+
+Evolution rounds are indexed as E0 (initial SC-GRPO policy), E1 (per-operation credit via counterfactual replay), E2 (final-bank feedback $H_{\mathrm{sig}}$), continuing up to E4. Critically, the agent proposes its own revisions without a stronger external model---the validation gate prevents degenerate revisions from persisting.
+
+\textbf{Model configurations.} Memory managers use Gemma~3 at 4B, 9B, and 27B scales. Answer models include Gemma~3 (9B, 27B) and proprietary LLMs (GPT, Claude). SFT data is generated using Gemini~3.1 Pro inside the Memory Environment. The architecture separates a trainable memory manager (writes the persistent bank) from a frozen answer agent (reads the bank to answer questions).
+
+\subsection{Results}
+\begin{itemize}
+  \item \textbf{Main result:} MemRSI achieves \textbf{+8.6 average judge score points} over the strongest controlled baseline (UniversalRAG) across three multimodal long-term conversational memory benchmarks (Mem-Gallery, LoCoMo, and a third benchmark) evaluated in eight settings against eleven baselines.
+  \item \textbf{Cross-benchmark generalization:} A policy trained \emph{only on Mem-Gallery} improves over its untrained manager in \textbf{all seven unseen evaluation settings} without any adaptation, by \textbf{up to 11.3 points}---demonstrating strong zero-shot transfer of learned memory management skills.
+  \item \textbf{Component ablation (Mem-Gallery):} Free-form memory (no environment): 78.20; + SFT: 83.22; + matched continuation: 84.36; structured bank (MemRSI-Env): 83.80; + SC-GRPO: 85.60; full MemRSI: \textbf{88.00}. The structured environment contributes +5.60 over free-form, SC-GRPO adds +1.80, and evolution adds +2.40.
+  \item \textbf{Category-level analysis:} Reasoning questions (combining several pieces of evidence) improved from 78.5 to \textbf{85.5} (+7.0). Open-robustness achieved 84.5 (best). Answer refusal showed a relative drop from 90.5 to 86.9---the only category with a clear decrease, reflecting a tension between memory storage volume and correct refusal of unanswerable questions.
+  \item \textbf{Evolution progression:} E0 (SC-GRPO baseline): ${\sim}$85.6; E1 (per-operation credit): ${\sim}$85.9; E2 (final-bank feedback $H_{\mathrm{sig}}$): \textbf{86.97} (+1.05 over E1). Retained revisions tended to sharpen credit assignment, with all successful revisions on the learning side ($H_{\mathrm{reward}}$ and $H_{\mathrm{opt}}$) rather than the memory structure side ($H_{\mathrm{build}}$, $H_{\mathrm{read}}$).
+  \item \textbf{Scale consistency:} Benefits hold across 4B, 9B, and 27B parameter memory managers, and extend to diverse answer models including proprietary GPT and Claude.
+\end{itemize}
+
+\subsection{Limitations}
+Gains are partly benchmark-dependent, varying across different evaluation settings. Computational costs are not fully disclosed. The validation protocol uses a fixed read protocol, constraining what can be evaluated. There is an inherent tension between memory storage volume and correct answer refusal (90.5 $\rightarrow$ 86.9 on refusal tasks). Not all proposed harness revisions lead to improvement---some are rejected post-verification. The relationship between the number of evolution rounds and gains is not fully characterized. Scalability to multi-tenant contexts with permission boundaries is untested. Handling of contradictory or stale memories is not fully addressed. Whether the validation judge remains fixed and inaccessible to agent modification---a critical safeguard against reward hacking---relies on the ``retained only if scores improve'' gate rather than a formal proof of incorruptibility. All retained revisions were on the learning side ($H_{\mathrm{reward}}$, $H_{\mathrm{opt}}$); whether memory structure revisions ($H_{\mathrm{build}}$, $H_{\mathrm{read}}$) could help in other environments remains open.
+
+\subsection{Relevance to My Research}
+This paper is directly relevant to \emph{continual learning for LLM agents} (Topic~3) through its combination of persistent memory management, recursive self-improvement, and harness evolution---three core challenges in building agents that learn continuously. The recursive policy-harness evolution framework addresses a fundamental limitation of prior RSI work we have reviewed: TT-RSI (Review~\#157) improved solutions through iterative refinement but kept the training infrastructure fixed; Self-Improvement Memory (Review~\#152) enabled continual RSI through memory but did not modify the training harness itself; RSIHub (Review~\#139) composed evolution methods but assumed fixed component interfaces. MemRSI closes this loop by co-evolving \emph{what} the agent learns (policy) with \emph{how} it learns (harness), which is the natural next step for self-evolving agents.
+
+The SC-GRPO contribution---state-conditioned GRPO with per-operation counterfactual credit assignment---connects to our RL reviews (Topic~2): DelTA (Review~\#57) introduced discriminative token credit for RLVR, CoRT (Review~\#99) used counterfactual replay for rubric-guided optimization, and the Privileged OPD analysis (Review~\#159) showed that credit assignment compatibility determines whether teacher knowledge helps. MemRSI's counterfactual replay at the \emph{operation} level (rather than token level) provides a coarser but more interpretable credit signal for memory actions. The finding that all retained evolution revisions targeted $H_{\mathrm{reward}}$ and $H_{\mathrm{opt}}$ (the learning side) rather than $H_{\mathrm{build}}$ and $H_{\mathrm{read}}$ (the memory structure side) suggests that for memory agents, \emph{how feedback is computed matters more than how memory is organized}---a finding that parallels LoopTitan's conclusion (Review~\#160) that optimizer choice matters more than architectural complexity.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Harness Evolution for Agentic RL Beyond Memory}
+\textbf{Gap:} MemRSI demonstrates recursive harness evolution for memory management, but the diagnose-revise-retrain-validate loop is domain-general. Current agentic RL methods (RAGEN-2, SEED, ABSeeker from our prior reviews) all use fixed training harnesses: the reward function, rollout structure, advantage computation, and credit assignment are designed once and remain static throughout training. As agents improve and their failure modes shift from basic tool-use errors to subtle reasoning failures, the fixed harness continues addressing old patterns. MemRSI's key contribution---letting the agent itself diagnose failures and propose harness revisions---should transfer to any agentic RL setting with traceable feedback.
+
+\textbf{Approach:} Generalize the four-component harness decomposition ($H_{\mathrm{build}}$, $H_{\mathrm{read}}$, $H_{\mathrm{reward}}$, $H_{\mathrm{opt}}$) to multi-step agentic tasks by redefining each component: $H_{\mathrm{build}}$ becomes trajectory segmentation (how episodes are structured), $H_{\mathrm{read}}$ becomes state observation filtering (what the agent sees at each step), $H_{\mathrm{reward}}$ becomes step-level reward shaping (how intermediate rewards are computed), and $H_{\mathrm{opt}}$ becomes advantage estimation (how credit is assigned across steps). Apply the diagnose-revise-retrain-validate cycle to WebArena or SWE-bench agent training, where the agent examines its failed trajectories, proposes revisions to its training harness (e.g., changing from outcome-only reward to step-level credit, or modifying the state representation), and retains only revisions that improve validation performance. The validation gate is critical: use a held-out set of tasks to prevent reward hacking. Compare against fixed-harness baselines (standard GRPO, PPO) and against oracle harness tuning (human-designed harness schedules).
+
+\textbf{Feasibility:} High. The four-step evolution cycle (diagnose-revise-retrain-validate) is already implemented in MemRSI and requires no architectural changes to generalize. The main challenge is computational: each evolution round requires a full retraining cycle. MemRSI shows that 2--4 rounds suffice for memory tasks; agentic tasks with longer horizons may require more. A practical mitigation is to use smaller proxy tasks for harness validation before committing to full-scale retraining.
+
+\subsection{Direction 2: Memory Structure Evolution via Adversarial Probing}
+\textbf{Gap:} All retained MemRSI revisions targeted the learning side ($H_{\mathrm{reward}}$, $H_{\mathrm{opt}}$), with no successful revisions to memory structure ($H_{\mathrm{build}}$, $H_{\mathrm{read}}$). The authors note this may be environment-dependent, but an alternative explanation is that the diagnose step---which uses the agent's own experience---lacks the adversarial pressure needed to identify structural memory failures. The agent's experience is generated by its own policy, which has already adapted to the current memory structure; it cannot observe failures that a \emph{different} memory structure would have prevented. This creates a blind spot: structural improvements require counterfactual evidence (``what if the memory were organized differently?'') that the agent's own experience does not provide.
+
+\textbf{Approach:} Augment the diagnose step with \emph{adversarial probing}: generate queries specifically designed to expose structural weaknesses in the current memory bank. For example, (1)~generate temporal queries that require tracking state transitions across sessions (testing whether the layered structure captures temporal ordering), (2)~generate cross-modal queries that require linking text evidence to image evidence (testing whether source provenance is sufficiently fine-grained), (3)~generate contradiction queries that present conflicting information across sessions (testing whether the UPDATE operation correctly handles superseded facts). For each probe type, compare performance under the current $H_{\mathrm{build}}$ against alternative structures (flat vs.\ layered, with vs.\ without temporal indexing, with vs.\ without cross-modal linking). When probing reveals a structural weakness, propose a targeted $H_{\mathrm{build}}$ revision and validate it. This creates the adversarial pressure missing from self-diagnosis: the probes deliberately target edge cases that the agent's normal experience would not cover.
+
+\textbf{Feasibility:} Moderate. Generating adversarial probes requires either a separate probe-generation model or rule-based probe templates. The probe evaluation is straightforward (compare QA scores under current vs.\ alternative memory structures). The main risk is that adversarial probes may not reflect realistic usage patterns; mitigation is to weight probe results by estimated frequency in real conversations. The MemRSI framework already supports the retrain-validate cycle; the innovation is in the diagnose step.
+
+\subsection{Direction 3: Continual Harness Evolution Across Deployment Domains}
+\textbf{Gap:} MemRSI trains on Mem-Gallery and shows zero-shot transfer to unseen benchmarks (up to +11.3 points), but the harness itself does not adapt to new domains. When deployed in a new domain (e.g., medical consultations, legal case management, educational tutoring), the memory structure, reward signals, and credit assignment patterns may differ substantially from the training domain. The current framework requires a fixed validation set from the target domain to evaluate harness revisions, but in continual deployment, the target domain shifts over time and no fixed validation set is available.
+
+\textbf{Approach:} Develop a \emph{streaming harness evolution} protocol that adapts the harness online during deployment. The key idea: replace the fixed validation set with a \emph{rolling validation window} that uses the most recent $k$ sessions as the validation set. At regular intervals (e.g., every 100 sessions), the agent runs the diagnose-revise cycle, proposes harness modifications, and validates them against the rolling window. To prevent catastrophic harness regression (a bad revision that passes the rolling window but hurts overall performance), maintain a \emph{harness checkpoint} that can be restored if performance drops below a moving average threshold. This creates a continual learning loop at two levels: the policy adapts to new content (via SC-GRPO on new sessions), and the harness adapts to new domain characteristics (via rolling evolution). Connect this to our prior reviews of continual learning: EvoMemState (Review~\#146) evolved memory states for personal agents but kept the training protocol fixed; Macaron-V1 (Review~\#112) used mixture-of-LoRA for continual learning but did not modify the training harness. Streaming harness evolution would address both the policy and harness adaptation needs identified in these works.
+
+\textbf{Feasibility:} Moderate. The rolling validation window is straightforward to implement. The main challenge is stability: frequent harness revisions could introduce oscillation if the rolling window is too short or domain shifts too rapidly. A practical starting point is to test with synthetic domain shifts (e.g., switching from casual conversations to technical discussions to medical queries) in the Mem-Gallery framework, measuring both forward transfer (performance on the new domain) and backward stability (performance on previous domains). The MemRSI codebase already supports the evolution cycle; the innovation is in the streaming adaptation protocol.
+
+\section{Conclusion}
+Liu et al.\ introduce MemRSI, a framework that co-evolves memory agent policies with their training harnesses through recursive self-improvement. The four-step evolution cycle (diagnose-revise-retrain-validate) enables the agent to identify its own failure patterns, propose harness modifications, and retain only those that demonstrably improve memory utility---all without requiring a stronger external model. State-Conditioned GRPO provides per-operation credit assignment via counterfactual replay, conditioning each rollout group on the same historical memory state. MemRSI achieves \textbf{+8.6 average points} over the strongest baseline across three multimodal memory benchmarks, with zero-shot transfer to all seven unseen settings (up to +11.3 points) and consistent gains across 4B--27B model scales. The component ablation reveals that the structured memory environment contributes +5.60, SC-GRPO adds +1.80, and evolution adds +2.40. A notable finding is that all retained evolution revisions targeted the learning side of the harness (reward shaping and policy update) rather than the memory structure side, suggesting that \emph{how feedback is computed matters more than how memory is organized} for current memory tasks. The recursive policy-harness evolution framework is domain-general and represents a natural next step for self-evolving agents: rather than just improving the policy within a fixed training setup, the agent improves the training setup itself.
+
+\begin{thebibliography}{1}
+\bibitem{liu2026memrsi}
+L.~Liu, T.~Wei, Y.~Bei, S.~Cheng, X.~Ning, Z.~Li, Z.~Liu, J.~Zou, H.~Wang, Z.~Yue, D.~Fu, J.~Sun, H.~Ma, Y.~Zhang, Q.~Wang, R.~Li, S.~Li, X.~Fan, B.~Peng, W.~Li, and L.~Zhang,
+``MemRSI: Learning Self-Improving Memory Agents via Recursive Policy-Harness Evolution,''
+\textit{arXiv preprint arXiv:2611.36706}, 2026.
+\end{thebibliography}
+
+\end{document}
