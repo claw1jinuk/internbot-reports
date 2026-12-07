@@ -1,0 +1,108 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: Towards Training Your Language Flow Model\\from Scratch}
+\author{Auto-generated Report}
+\date{December 5, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Prior continuous flow language models---including LangFlow (Review~\#33), Large Flow Language Models (Review~\#135), and AURORA-LM (Review~\#106)---relied on distillation from pre-trained autoregressive teachers, inheriting their biases and limiting the exploration of flow-native training dynamics. Abdessaied et al.~\cite{abdessaied2026flung} present FLUNG, the \emph{first} scalable from-scratch recipe for continuous flow language models at the 8B parameter scale, trained on 1T tokens without any autoregressive teacher. The paper introduces Variational Flow Matching (VFM), a framework that resolves a fundamental tension in continuous flow language models: the embedding scale determines when tokens become decodable during the denoising trajectory, and standard embeddings (norm $\sqrt{d_e} \approx 27.7$) make tokens decodable too early, collapsing the flow to a trivial identity mapping. FLUNG normalizes embeddings to a sphere of radius $c = 1.2$, enabling genuine continuous transport from noise to data.
+
+\subsection{Method}
+\textbf{Variational Flow Matching (VFM).} The framework uses three components: linear noising, categorical readout, and cross-entropy loss. The noising process creates an interpolation between noise $\epsilon \sim \mathcal{N}(0, I)$ and the target embedding $c \cdot \hat{e}_k$:
+\[
+  z_t = (1-t) \cdot \epsilon + t \cdot c \cdot \hat{e}_k,
+\]
+where $\hat{e}_k = e_k / \|e_k\|$ is the $L_2$-normalized embedding for token $k$ and $c$ controls the embedding scale. The model learns a velocity field $v_\theta(z_t, t)$ and a readout head $p_\theta(k \mid z_t, t)$ jointly optimized with:
+\[
+  \mathcal{L} = \mathbb{E}_{t, \epsilon}\big[\lambda_v \|v_\theta - (c\hat{e}_k - \epsilon)\|^2 + \lambda_{\mathrm{CE}} \cdot \mathrm{CE}(k, p_\theta)\big].
+\]
+
+\textbf{Decodability analysis.} The central theoretical contribution is Proposition~1, which characterizes the noise level $t^*$ at which a token becomes decodable (its embedding is the nearest neighbor in the vocabulary). For the noised state $z_t = (1-t)\epsilon + tc\hat{e}_k$, the probability that token $k$ is correctly decoded transitions sharply around:
+\[
+  t^* \approx \frac{\sqrt{d_e}}{c + \sqrt{d_e}}.
+\]
+With standard embeddings ($c \approx \sqrt{d_e} \approx 27.7$ for Qwen3's $d_e = 768$), $t^* \approx 0.5$, meaning tokens are decodable for half the trajectory---the model can simply copy the noisy input without learning meaningful transport. With the FLUNG normalization ($c = 1.2$), $t^* \approx 0.96$, forcing the model to perform genuine denoising across the full trajectory.
+
+\textbf{Mixed noise schedule.} A logit-normal distribution for the bulk of timesteps (mean $\mu = 0$, scale $\sigma = 1$) combined with uniform sampling in the tails, ensuring sufficient training signal at both ends of the trajectory.
+
+\textbf{Architecture.} A Diffusion Transformer (DiT) with 34 layers, width 3,584, 56 attention heads (8B config), using RoPE position encoding, self-conditioning (the model's previous-step prediction is fed back as conditioning), and the Qwen3 tokenizer (151,936 tokens). Semi-autoregressive generation: tokens are generated in blocks, with blocks processed autoregressively but tokens within each block generated in parallel via flow.
+
+\textbf{Four-stage training pipeline.}
+\begin{enumerate}
+  \item \emph{Pre-training}: 0.82T tokens on web data with block-parallel generation.
+  \item \emph{Mid-training}: 200B tokens on higher-quality data for knowledge refinement.
+  \item \emph{SFT}: 4.7B tokens on instruction-following data.
+  \item \emph{Post-training}: Adapted DPO and GRPO losses for flow models using 1,201k preference pairs. The DPO loss is modified to use the flow model's log-likelihood (computed via the probability flow ODE) rather than autoregressive log-probabilities. GRPO samples multiple flow completions per prompt and uses group-relative advantages.
+\end{enumerate}
+
+\textbf{Distillation for speedup.} Flow-map distillation compresses the multi-step ODE into fewer steps, and guidance distillation removes the need for classifier-free guidance at inference. Together these achieve up to \textbf{13$\times$ speedup} over the base model while maintaining quality.
+
+\subsection{Results}
+\begin{itemize}
+  \item \textbf{Pre-training benchmarks (8B, 64 steps):} GSM8K 74.24, MATH 39.74, HumanEval 41.50, MBPP 35.64. These are competitive with other flow/diffusion language models but below autoregressive baselines trained on much more data.
+  \item \textbf{Post-training (8B, 64 steps + early stopping):} GSM8K \textbf{88.9}, MATH \textbf{51.0}, HumanEval \textbf{71.7}, IFEval \textbf{76.3}, MT-Bench \textbf{5.78}. Post-training provides large gains: +14.7 on GSM8K, +11.3 on MATH, +30.2 on HumanEval, demonstrating that DPO/GRPO transfer effectively to flow models.
+  \item \textbf{Comparison to other flow/diffusion LLMs:} At 8B scale, FLUNG outperforms LLaDA (8B, distilled), iLLaDA, Dream, and Sigma on reasoning benchmarks (GSM8K, MATH, HumanEval) while being the only model trained \emph{entirely from scratch} without an AR teacher. On MMLU, FLUNG scores 48.65---significantly below OLMo~3 (65--69) and LLaDA (63.2), which is the main weakness.
+  \item \textbf{Factual alignment:} Post-training dramatically improves factual accuracy on SimpleQA: wrong answers drop from \textbf{97\% to 34\%}, demonstrating that GRPO/DPO can correct factual errors in flow models.
+  \item \textbf{Parallel decoding advantage (1B scale):} VFM leads on all 7 benchmark tasks at 8 tokens/step parallel decoding, outperforming both AR models and masked diffusion models at the same parallel generation rate.
+  \item \textbf{Ablation on embedding scale $c$:} $c = 1.2$ significantly outperforms $c = 5.0$ and $c = 27.7$ (default), confirming the decodability analysis. At $c = 27.7$, the model barely learns ($<$10\% accuracy on GSM8K).
+  \item \textbf{Ablation on noise schedule:} The mixed logit-normal + uniform schedule outperforms pure logit-normal and pure uniform schedules.
+  \item \textbf{Self-conditioning (self-flow):} Including previous-step predictions as conditioning improves generation quality, especially at fewer denoising steps.
+  \item \textbf{Step reduction:} From 64 to 32 steps, quality degrades minimally. With distillation, 4--8 step generation approaches 64-step quality, enabling practical deployment speeds.
+\end{itemize}
+
+\subsection{Limitations}
+The semi-autoregressive block packing requires \textbf{2$\times$ training compute} compared to standard autoregressive training, as each block must be processed with its own attention context. The block size is fixed and not dynamically selected---adaptive block sizes could improve efficiency by using larger blocks for predictable regions and smaller blocks for complex ones. The total training budget is only 1T tokens, far below the 15--18T tokens used for comparable AR models (e.g., Qwen3-8B), making direct comparisons unfair. The ablation grid for embedding scale $\times$ noise schedule is incomplete; more combinations would strengthen the design recommendations. MMLU performance (48.65) is significantly below AR baselines (65--69), suggesting that multiple-choice knowledge retrieval may be a structural weakness of flow models. The post-training recipe (DPO + GRPO) is adapted but not specifically optimized for flow models; flow-native RL methods (e.g., V-GRPO from Review~\#42, Flow-DPPO from Review~\#71) could potentially provide further gains.
+
+\subsection{Relevance to My Research}
+This paper is a landmark for \emph{diffusion LLM} (Topic~4), establishing the first viable from-scratch training recipe for continuous flow language models at 8B scale. It directly builds on and supersedes several of our prior reviews: LangFlow (Review~\#33) demonstrated that continuous diffusion rivals discrete for language modeling but relied on distillation; Large Flow Language Models (Review~\#135) scaled flow models but also required AR teachers; AURORA-LM (Review~\#106) used autoencoders for continuous-latent diffusion but inherited teacher biases. FLUNG eliminates the teacher dependency entirely.
+
+The decodability analysis (Proposition~1) provides the first \emph{theoretical} explanation for why naive continuous flow training fails: standard embedding scales make tokens decodable too early, collapsing the flow to identity. This resolves a mystery that has plagued the field---why continuous flow models required distillation while discrete diffusion models (LLaDA, Sumi, BYOD from our reviews) could train from scratch. The answer is that discrete models have a natural decodability boundary (the mask token), while continuous models need artificial embedding normalization to create one.
+
+The post-training results are particularly relevant to \emph{reinforcement learning} (Topic~2): DPO and GRPO transfer effectively to flow models, with GRPO achieving +14.7 GSM8K and reducing SimpleQA errors from 97\% to 34\%. This connects to our Flow-DPPO review (\#71) and V-GRPO review (\#42), extending the evidence that standard RL post-training methods work across generation paradigms. The 13$\times$ distillation speedup connects to our efficiency reviews (Topic~1), particularly the flow-map distillation approach that compresses multi-step ODEs.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Token-Budget Scaling via Adaptive Decodability}
+\textbf{Gap:} FLUNG uses a fixed block size for semi-autoregressive generation, treating all token positions equally. However, the decodability analysis reveals that different tokens become decodable at different noise levels---common tokens (high-frequency words, punctuation) have larger effective embedding margins and become decodable earlier than rare tokens (technical terms, proper nouns). This suggests that the number of denoising steps needed varies by token difficulty, but FLUNG applies the same step count uniformly. The fixed block size similarly ignores that some text regions are more predictable than others.
+
+\textbf{Approach:} Develop an \emph{adaptive decodability scheduler} that allocates denoising steps non-uniformly across token positions within a block. At each denoising step, compute the token-level decodability margin (distance to the nearest neighbor in embedding space) for each position. Positions that are already clearly decodable (high margin) can be ``frozen'' early, saving compute for positions that remain ambiguous. This creates a dynamic compute allocation where easy tokens use 4--8 steps and hard tokens use 32--64 steps, with the total compute budget determined by the content difficulty. Implement this as a modification to FLUNG's inference loop: after each step, compute margins for all positions, freeze high-confidence positions, and continue denoising only uncertain ones. The training procedure remains unchanged (uniform steps); the adaptation is purely at inference time.
+
+\textbf{Feasibility:} High. The decodability margin is already computable from the readout head's softmax distribution (entropy or top-1 probability). The only engineering challenge is handling the variable-length denoising across positions efficiently on GPU hardware. DStreamer (2612.04814, today's papers) addresses similar streaming efficiency challenges for diffusion serving, providing relevant infrastructure. A practical starting point is the 1B FLUNG model with block size 8, measuring speedup and quality tradeoff on GSM8K and HumanEval.
+
+\subsection{Direction 2: Closing the MMLU Gap via Knowledge-Grounded Pre-Training}
+\textbf{Gap:} FLUNG's most significant weakness is MMLU performance: 48.65 vs.\ 65--69 for AR baselines. This 17--20 point gap on multiple-choice knowledge retrieval persists despite competitive performance on reasoning tasks (GSM8K, MATH, HumanEval). The paper attributes this to the limited 1T token budget, but an alternative hypothesis is that flow models have a structural difficulty with knowledge-intensive tasks: the continuous transport from noise to tokens may diffuse precise factual information across the trajectory, while AR models can directly memorize and retrieve token-level patterns. The SimpleQA improvement (97\% $\rightarrow$ 34\% errors after GRPO) suggests that factual knowledge \emph{can} be injected via post-training, but the remaining 34\% error rate is still far from AR baselines.
+
+\textbf{Approach:} Test two complementary interventions: (1)~\emph{Knowledge-focused pre-training data mixing}: increase the proportion of encyclopedic and factual data (Wikipedia, textbooks, curated knowledge bases) in FLUNG's training mix, measuring whether MMLU improves more than linearly with the data proportion---if flow models have a structural difficulty with knowledge, the marginal return should diminish. (2)~\emph{Retrieval-augmented flow generation}: at inference time, retrieve relevant passages for each query and condition the flow model on these passages (concatenated as context). This tests whether the MMLU gap stems from retrieval (the model cannot access stored facts) or generation (the model cannot select the correct answer even given the facts). If retrieval closes the gap, the problem is storage; if not, the problem is the generation mechanism itself. The decodability analysis predicts that precise factual tokens (proper nouns, numbers, dates) should have higher decodability thresholds ($t^*$ closer to 1.0) due to their distinctive embedding positions, suggesting that more denoising steps specifically for factual tokens could help.
+
+\textbf{Feasibility:} Moderate. Intervention (1) requires retraining at significant cost (even a 1B model at 100B tokens is non-trivial). Intervention (2) is cheap (inference-time only) and can be tested immediately on the released FLUNG checkpoints. The decodability-based step allocation from Direction~1 could specifically help factual tokens by giving them more refinement steps, providing a natural combination of the two directions.
+
+\subsection{Direction 3: Flow-Native Reinforcement Learning Beyond Adapted AR Losses}
+\textbf{Gap:} FLUNG adapts DPO and GRPO from their autoregressive formulations to flow models by computing log-likelihoods via the probability flow ODE. However, these adapted losses treat the flow model as a black-box likelihood estimator, ignoring the continuous trajectory structure that is unique to flow models. In AR models, the policy generates tokens sequentially and the reward is applied to the full sequence; in flow models, the policy generates tokens through a continuous denoising trajectory, and reward could potentially be applied \emph{at each step of the trajectory} rather than only at the final output. Our reviews of V-GRPO (Review~\#42, online RL for denoising models), Flow-DPPO (Review~\#71, divergence-aware proximal policy optimization for flow matching), and NormGuard (Review~\#80, norm constraints in flow-matching RL) all explored flow-specific RL formulations, but none were applied to from-scratch flow language models at the 8B scale.
+
+\textbf{Approach:} Develop a \emph{trajectory-level reward shaping} method for flow language model RL. Instead of computing a single reward at the final denoised output, estimate intermediate rewards at checkpoints along the denoising trajectory (e.g., at $t = 0.25, 0.5, 0.75, 1.0$) by partially decoding the intermediate state and scoring it with a reward model. The key insight from the decodability analysis: at each timestep $t > t^*$, some tokens are already decodable and can be evaluated; the intermediate reward is computed only on the decodable subset, providing an \emph{early} reward signal that shapes the trajectory before the final output is produced. This is analogous to process rewards in AR models but naturally structured by the flow's decodability schedule. Formally, define the trajectory reward as $R_{\mathrm{traj}} = \sum_i \gamma^i R(z_{t_i})$ where $R(z_{t_i})$ evaluates the decodable tokens at checkpoint $t_i$ and $\gamma$ is a discount factor. Apply this within the GRPO framework, using the trajectory reward instead of the outcome-only reward.
+
+\textbf{Feasibility:} Moderate. Computing intermediate rewards requires running the reward model at multiple trajectory checkpoints, increasing RL training cost by ${\sim}3$--$4\times$. However, the decodability analysis provides a principled criterion for when intermediate evaluation is meaningful (only score tokens with margin above a threshold). The FLUNG post-training pipeline already implements GRPO for flow models; the modification adds trajectory-level reward computation to the existing rollout loop. A practical starting point is to test at the 1B scale with 2--3 trajectory checkpoints and compare against the standard endpoint-only GRPO from the paper.
+
+\section{Conclusion}
+Abdessaied et al.\ present FLUNG, the first scalable from-scratch recipe for continuous flow language models at 8B parameters. The central contribution is the decodability analysis showing that embedding scale $c$ controls the noise level at which tokens become decodable: standard embeddings ($c \approx \sqrt{d_e}$) make tokens decodable at $t^* \approx 0.5$, collapsing the flow to identity, while FLUNG's normalization ($c = 1.2$) pushes $t^*$ to 0.96, enabling genuine continuous transport. With a four-stage training pipeline (pre-training on 0.82T tokens, mid-training, SFT, and adapted DPO/GRPO post-training), FLUNG achieves competitive results on reasoning benchmarks (GSM8K 88.9, MATH 51.0, HumanEval 71.7) and dramatically improves factual accuracy (SimpleQA errors: 97\% $\rightarrow$ 34\%). At 1B scale, VFM leads all baselines on 7 tasks at 8-token parallel decoding. Flow-map and guidance distillation achieve \textbf{13$\times$ speedup} for practical deployment. The main weakness is MMLU (48.65 vs.\ 65--69 for AR baselines), attributable to limited training budget and potential structural challenges with knowledge retrieval. By eliminating the dependence on autoregressive teachers, FLUNG opens the path to flow-native training dynamics, post-training methods, and architectural innovations that are unconstrained by AR model design.
+
+\begin{thebibliography}{1}
+\bibitem{abdessaied2026flung}
+A.~Abdessaied, R.~Addanki, A.~Sauer, D.~Podell, and R.~Rombach,
+``Towards Training Your Language Flow Model from Scratch,''
+\textit{arXiv preprint arXiv:2612.06003}, 2026.
+\end{thebibliography}
+
+\end{document}
