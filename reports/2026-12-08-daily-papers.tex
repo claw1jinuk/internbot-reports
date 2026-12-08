@@ -1,0 +1,120 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: The True Teacher Is Data: Matching Diffusion Rollouts to Data Distributions}
+\author{Automated Research Review}
+\date{December 8, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Current diffusion model post-training methods---including distillation, reward-based fine-tuning, and adversarial approaches---universally require access to teacher model internals (weights, intermediate activations, score functions, or velocity fields). This imposes three critical limitations: (1) proprietary models such as GPT-Image and Midjourney do not expose their internals, precluding their use as teachers; (2) reward-based methods suffer catastrophic diversity loss, with Turbo+RL models losing 53--60\% of DINO diversity and 31--42\% of CLIP diversity; and (3) training on teacher-visited states causes compounding exposure bias when the student drifts from the teacher's trajectory at inference time. The paper proposes that the data itself---output images from a target distribution---provides sufficient supervision without requiring any teacher model internals.
+
+\subsection{Method: Data-aligned Rollout Distribution Matching (DaRo)}
+The core innovation is the \textbf{distribution corridor}: rather than supervising only the final output, DaRo constructs intermediate target distributions at every noise level along the denoising path. At noise level $\sigma_k$, the target distribution is obtained by forward-noising reference images to that same level:
+\begin{equation}
+z_{\sigma_k} = (1 - \sigma_k) \cdot \mathcal{E}(x) + \sigma_k \cdot \epsilon, \quad \epsilon \sim \mathcal{N}(0, I),
+\end{equation}
+where $x \sim p_{\text{tgt}}(\cdot|c)$ are target images and $\mathcal{E}$ is the VAE encoder. This creates a smooth corridor from the Gaussian prior ($\sigma=1$) to the clean target distribution ($\sigma=0$).
+
+Matching is performed in feature space using a frozen DINOv2 encoder. Both student rollout states and forward-noised references are decoded through the frozen VAE decoder and passed through DINOv2 to obtain patch-token features. The loss employs \textbf{energy distance} between token-level feature bags:
+\begin{equation}
+\ell_k = \frac{2}{AB}\sum_{a,b}\|X_{k,a} - Y_{k,b}\|_2 - \frac{1}{A(A-1)}\sum_{a \neq a'}\|X_{k,a} - X_{k,a'}\|_2 - \frac{1}{B(B-1)}\sum_{b \neq b'}\|Y_{k,b} - Y_{k,b'}\|_2,
+\end{equation}
+where $X_{k,a}$ are student patch-token features and $Y_{k,b}$ are reference patch-token features at step $k$. The three terms provide attraction (cross-term), repulsion (student self-distance for diversity), and a reference constant. The total loss sums over all $K=8$ denoising steps with \textbf{stop-gradient localization}, blocking gradient propagation through earlier steps to avoid memory-intensive backpropagation through the full rollout chain.
+
+Training uses $N=4$ student rollouts and $M=4$ reference images per prompt. The DaRo-MD dataset comprises 360K images from GPT-Image-2.0 (200K), Midjourney (20K), GPT-Image-2.5 (20K), Nano Banana Pro (20K), and Qwen-Image-2.1 (100K).
+
+\subsection{Key Results}
+DaRo achieves state-of-the-art results across three major image generation models at 8 denoising steps:
+
+\textbf{Generation quality.} On Qwen-Image-2.1, DaRo at 8 steps achieves FID 17.04, surpassing the 40-step reference model's FID of 17.59 while dramatically improving over Turbo (FID 26.63) and DMD2 (FID 22.15). DINO text-image alignment reaches 88.34 (vs.\ 83.69 Turbo, 77.19 DMD2). On Z-Image, DaRo achieves FID 16.23 at 8 steps versus 15.81 at the 50-step reference, with superior DINO (70.60 vs.\ 64.88) and SigLIP (86.07 vs.\ 81.62). On HunyuanImage-3.0, DaRo reduces FID by 13.6\% (28.25$\to$24.41) and CMMD by 17.4\% (11.01$\to$9.09) relative to the Instruct-Distil baseline.
+
+\textbf{Diversity preservation.} DaRo retains 97--98\% of the base model's diversity (DINO-Div drops only 2.0\%, CLIP-Div drops 3.4\%), compared to Turbo losing 20--22\% and Turbo+RL losing 42--60\%. DaRo achieves the highest coverage (85.75) with zero mode collapse instances.
+
+\textbf{Ablations.} Removing the corridor (terminal-only loss) nearly halves the distribution shift recovery (Gap: 62.73\%$\to$32.80\%). Removing reference data (self-distillation) drops Gap to 11.44\%, confirming that supervision comes from the data itself. Reference data choice critically affects quality: Midjourney data achieves the lowest FD-SigLIP2 (19.46) and highest Gap (70.50\%).
+
+\textbf{Human preference.} DaRo-enhanced models achieve 64.9--74.7\% preference rates versus baselines (34.4--60.3\%).
+
+\subsection{Limitations}
+The energy distance computation incurs quadratic complexity in the number of patch tokens ($O(AB)$). The supervision signal depends entirely on the frozen DINOv2 encoder, propagating any encoder biases into training. The method inherits the style and biases of the reference dataset. Models up to 80B parameters were trained, but each training iteration requires 8 forward passes through the model per rollout. No theoretical convergence guarantees are provided, and the approach requires a VAE latent-space architecture.
+
+\subsection{Relevance to Diffusion Language Models}
+While the paper focuses on image generation, the conceptual framework transfers to discrete and continuous text diffusion models. The distribution corridor can be constructed by forward-corrupting target text sequences (via masking, uniform noise, or absorbing states) to each noise level, providing intermediate supervision at every denoising step. The energy distance over patch-token features can be adapted to contextual embeddings from a frozen language model encoder. The ``true teacher is data'' philosophy is especially pertinent for text diffusion: state-of-the-art text is generated by proprietary autoregressive LLMs whose internals are inaccessible, so learning from output text alone is the only viable path. Stop-gradient localization transfers directly as a general technique for multi-step rollout training. Key adaptation challenges include handling discrete token spaces (requiring embedding-space formulations or discrete distribution metrics) and replacing the VAE decoder pipeline with token-to-embedding mappings.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Distribution Corridors for Discrete Diffusion Language Models}
+\textbf{Gap.} DaRo's corridor concept provides intermediate supervision that halves the distribution shift (Gap: 62.73\% vs.\ 32.80\% terminal-only), but it has only been validated for continuous latent-space image diffusion. Discrete text diffusion models (MDLM, SEDD, masked diffusion) operate in token space where forward corruption is a discrete masking or transition process, and no analogous corridor supervision method exists.
+
+\textbf{Approach.} Construct discrete distribution corridors by forward-corrupting high-quality reference text with the discrete corruption kernel at each noise level. Replace the energy distance over DINOv2 features with a token-level distributional divergence: compute soft token distributions from frozen encoder contextual embeddings at each intermediate step, and minimize a Sinkhorn divergence or maximum mean discrepancy between student and reference intermediate distributions. Apply stop-gradient localization to decouple per-step gradient updates.
+
+\textbf{Feasibility.} The frozen encoder component (e.g., a pretrained BERT or sentence transformer) is readily available. The main technical challenge is defining a meaningful distance metric between partially-corrupted discrete sequences. Sinkhorn divergence over contextualized embeddings is a well-studied proxy. Expected timeline: 3--4 months for a proof-of-concept on a 1B-parameter masked diffusion LM.
+
+\subsection{Direction 2: Data-Driven Post-Training for Flow-Based Language Models via Output-Only Supervision}
+\textbf{Gap.} Flow-based language models such as FLUNG, LangFlow, and Large Flow Language Models operate in continuous embedding space and use velocity-field regression for training. Current post-training methods for these models rely on teacher velocity fields or reward models, inheriting the same access constraints and reward-hacking risks that DaRo addresses for image diffusion. No data-only post-training method exists for continuous-space text flow models.
+
+\textbf{Approach.} Directly adapt DaRo to continuous-flow language models: forward-noise reference text embeddings to each intermediate time step using the flow-matching interpolation, then match student rollout embeddings to the noised reference embeddings via energy distance over frozen language model features. The continuous embedding space of flow-based text models makes this a more direct transfer than the discrete case. Use the DaRo-MD-style dataset construction with high-quality text generated by frontier autoregressive LLMs as the reference distribution.
+
+\textbf{Feasibility.} This is the most direct transfer since flow-based language models already operate in continuous space. The energy distance formulation applies with minimal modification: replace DINOv2 with a frozen text encoder and patch tokens with sequence-position embeddings. The key validation question is whether the energy distance provides sufficient signal for text quality when computed over language model features rather than vision features. Expected timeline: 2--3 months given the near-direct architectural match.
+
+\subsection{Direction 3: Corridor-Guided Diversity Regularization for Reward-Tuned Diffusion LLMs}
+\textbf{Gap.} The paper demonstrates that reward-based fine-tuning causes catastrophic diversity collapse (up to 60\% DINO diversity loss). This problem extends to diffusion LLMs fine-tuned with RLHF or GRPO-style reward optimization, where mode collapse manifests as repetitive phrasing, reduced vocabulary diversity, and loss of stylistic range. Current diversity regularization methods (e.g., KL penalties from the base model) are coarse-grained and do not provide step-level supervision.
+
+\textbf{Approach.} Combine reward optimization with corridor-based diversity regularization: at each denoising step during reward-tuned training, add a corridor energy distance term that penalizes deviation from the base model's intermediate distribution. This creates a step-level diversity anchor that is more fine-grained than a terminal KL penalty. The corridor reference can be generated by the base model itself (self-corridor), requiring no external data. Formulate the combined objective as: $\mathcal{L} = \mathcal{L}_{\text{reward}} + \lambda \sum_{k=1}^{K} \ell_k^{\text{corridor}}$, where $\lambda$ controls the diversity-quality tradeoff.
+
+\textbf{Feasibility.} The base model's self-corridor is free to construct (just run the base model and cache intermediate distributions). The main research question is calibrating $\lambda$ to maximize reward gains while preserving diversity. This directly addresses a critical bottleneck in deploying reward-tuned diffusion LLMs. Expected timeline: 2--3 months, as it builds on existing reward-tuning infrastructure.
+
+\section{Conclusion}
+DaRo introduces a principled paradigm shift in diffusion model post-training by demonstrating that output data alone---without teacher model internals---provides sufficient supervision for state-of-the-art quality and diversity. The distribution corridor concept, which constructs intermediate target distributions at every noise level, proves essential (ablation shows 2$\times$ improvement over terminal-only supervision). Energy distance over frozen encoder features provides a robust, distribution-level matching signal that avoids mode collapse. For diffusion language model research, the most promising transfer paths are: (1) adapting corridors to discrete diffusion via embedding-space distributional divergences, (2) direct application to continuous-flow language models where the architectural match is near-exact, and (3) using corridor-based diversity regularization to prevent the catastrophic mode collapse observed in reward-tuned models.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{daro2026}
+Jiang, Z., Po, L.M., Hao, Y., Sun, X., Xu, X., Gong, G., Wang, Y., Chen, X.
+\newblock The True Teacher Is Data: Matching Diffusion Rollouts to Data Distributions.
+\newblock \emph{arXiv preprint arXiv:2612.05783}, 2026.
+
+\bibitem{mdlm2024}
+Sahoo, S., Arriola, M., Schiff, Y., Gokaslan, A., Marroquin, E., Chiu, J.T., Rush, A., Kuleshov, V.
+\newblock Simple, Effective and Efficient: A Simple Generalized Framework for Masked Diffusion Language Models.
+\newblock \emph{arXiv preprint arXiv:2406.07524}, 2024.
+
+\bibitem{flung2026}
+Rempel, A., et al.
+\newblock Towards Training Your Language Flow Model from Scratch.
+\newblock \emph{arXiv preprint arXiv:2612.06003}, 2026.
+
+\bibitem{langflow2026}
+Li, Z., et al.
+\newblock LangFlow: Continuous Diffusion Rivals Discrete in Language Modeling.
+\newblock \emph{arXiv preprint arXiv:2604.11748}, 2026.
+
+\bibitem{dmd2}
+Yin, T., Gharbi, M., Zhang, R., Shechtman, E., Durand, F., Freeman, W.T., Park, T.
+\newblock Improved Distribution Matching Distillation for Fast Image Synthesis.
+\newblock \emph{arXiv preprint arXiv:2405.14867}, 2024.
+
+\bibitem{flowdppo2026}
+Wang, Z., et al.
+\newblock Flow-DPPO: Divergence Proximal Policy Optimization for Flow Matching Models.
+\newblock \emph{arXiv preprint arXiv:2606.11025}, 2026.
+
+\bibitem{sinkhorn2019}
+Feydy, J., S\'{e}journ\'{e}, T., Vialard, F.X., Amari, S., Trouv\'{e}, A., Peyr\'{e}, G.
+\newblock Interpolating between Optimal Transport and MMD using Sinkhorn Divergences.
+\newblock \emph{Proceedings of AISTATS}, 2019.
+
+\end{thebibliography}
+
+\end{document}
