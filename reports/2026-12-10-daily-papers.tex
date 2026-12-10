@@ -1,0 +1,128 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: ECOS: Exploration-Calibrated On-Policy Self-Distillation}
+\author{Automated Research Review}
+\date{December 10, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+On-policy self-distillation (OPSD) trains a student model $p_\theta$ using soft targets from a privileged EMA teacher $\bar{p}_\theta$ conditioned on verified answers. ExOPSD extends this by constructing extrapolated targets $q_t^{\text{ext}} = \mathrm{softmax}(\log p_t^T + \omega(\log p_t^T - \log p_t))$ that amplify the teacher-student gap to push the student beyond mere imitation. However, this extrapolation triggers a critical failure mode: \textbf{exploration collapse}---generation entropy drops abruptly, sampling becomes near-deterministic, and the model produces short degenerate outputs. This collapse is seed-dependent and unpredictable (e.g., Physics-1.7B: 57.5\% with one seed, 25.0\% with another), persists once begun, and cannot be detected by standard token-level monitoring (token entropy detects only 6/10 collapses; max-token probability and teacher-student KL detect 0/10).
+
+\subsection{Method}
+ECOS introduces \textbf{completion-level entropy flux}---a first-order prediction of how training on a given target distribution will change the model's trajectory-level entropy---and uses it to calibrate extrapolated targets before any parameter update.
+
+\textbf{Completion-level entropy} is defined as the expected total entropy across the student's generated trajectory:
+\begin{equation}
+H_C(p_\theta) = \mathbb{E}_{y \sim p_\theta(\cdot|x)}\left[\sum_{t=1}^{T(y)} H_t\right].
+\end{equation}
+The entropy flux $\Phi_C(q) = \sum_{t \in M(y)} \langle \hat{g}_t^C, q_t - p_t \rangle$ predicts the first-order change in $H_C$ from a logit update. The entropy gradient decomposes into two terms:
+\begin{equation}
+\hat{g}_t^C = \underbrace{-p_t \odot (\log p_t + H_t)}_{\text{direct effect}} + \underbrace{(G_{t+1} - c_t)(e_{y_t} - p_t)}_{\text{indirect (future-prefix) effect}},
+\end{equation}
+where $G_{t+1}$ is the future entropy return and $c_t$ is a leave-one-out baseline. The indirect term captures how current token choices affect future exploration---ablation shows removing it causes a catastrophic $-25.4$ point drop.
+
+\textbf{Teacher-relative budget.} Rather than an absolute entropy threshold, ECOS uses the teacher's own entropy impact as reference: $B_T = (1+\omega)\min\{\hat{\Phi}_T, 0\}$, allowing entropy reduction proportional to what the teacher itself would cause.
+
+\textbf{Exponential tilt calibration.} When the extrapolated target violates the budget ($\hat{\Phi}_{\text{ext}} < B_T$), ECOS solves:
+\begin{equation}
+q_t^*(v) = \frac{q_t^{\text{ext}}(v) \cdot \exp(\mu \cdot \hat{g}_t^C(v))}{Z_t},
+\end{equation}
+finding the closest distribution to the extrapolated target (in forward-KL) that satisfies the entropy constraint. The Lagrange multiplier $\mu \geq 0$ is found via bisection (20 steps). Targets already satisfying the budget pass through unchanged---only 8.9\% of targets are adjusted on fragile tasks (Physics-1.7B) and 1.7\% on stable tasks (Chemistry-4B).
+
+\subsection{Key Results}
+Across 15 task-scale configurations (5 tasks $\times$ Qwen3-1.7B/4B/8B), ECOS achieves \textbf{top-2 rankings in all configurations}.
+
+\textbf{Average accuracy:} ECOS reaches 62.5\% (1.7B), 69.1\% (4B), 70.3\% (8B), improving over ExOPSD by +2.3, +1.6, +3.2 points respectively. Notable individual gains include Biology-8B: +7.8 points (49.4\%$\to$57.2\%) and ToolUse-1.7B: +5.1 points (58.1\%$\to$63.2\%).
+
+\textbf{Cross-seed stability} on the highly unstable Physics-1.7B (5 seeds): ECOS achieves 52.2$\pm$4.7\% versus ExOPSD's 40.5$\pm$13.3\%---a 2.8$\times$ variance reduction with the worst-case seed improving from 25.0\% to 45.0\% (+20 points).
+
+\textbf{Early warning:} Completion-level entropy flux detects \textbf{all 10/10} collapsing runs with 3.3 steps of advance warning, compared to token entropy (6/10, 1.0 steps) and max-token probability or teacher-student KL (0/10 each).
+
+\textbf{Calibration operator comparison:} Exponential tilt (54.6$\pm$3.1) outperforms clip-to-teacher (49.6$\pm$5.1) and linear interpolation (45.8$\pm$10.6) on Physics-1.7B.
+
+\textbf{Overhead:} Only 1.5\% wall-clock time increase, with peak memory unchanged at 73.5 GB.
+
+\subsection{Limitations}
+The first-order entropy-flux approximation incurs $O(\alpha^2)$ error that may become significant with large learning rates. The method requires verified answers for the privileged teacher, limiting applicability to tasks with programmatic reward signals. Evaluation is restricted to Qwen3 models (1.7B/4B/8B) on SciKnowEval and ToolAlpaca---no comparison against standard RL methods (GRPO, PPO, DPO) or standard reasoning benchmarks (GSM8K, MATH, HumanEval). The optimal extrapolation strength $\omega$ varies across tasks (0.05--0.20), requiring task-specific tuning. The method is specific to the OPSD/ExOPSD framework and does not directly generalize to other policy optimization paradigms.
+
+\subsection{Relevance to RL and Policy Optimization for LLMs}
+ECOS advances RL for LLMs in several ways. First, it establishes that \textbf{completion-level} (not token-level) entropy is the right abstraction for diagnosing and preventing exploration collapse---an insight applicable beyond distillation to PPO, GRPO, and other RL methods where mode collapse is a concern. Second, it introduces \textbf{target calibration} as a novel intervention point, modifying the distillation target itself before any parameter update rather than post-hoc loss modifications. Third, the teacher-relative budget provides a self-calibrating reference that avoids task-specific entropy thresholds. Fourth, the exponential-tilt calibration bridges knowledge distillation and constrained policy optimization theory (TRPO/PPO-style KL constraints applied to dense per-trajectory targets). The demonstration that stability and performance are not inherently at odds---2.8$\times$ variance reduction with simultaneous accuracy improvement---is a significant practical result.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Completion-Level Entropy Flux for GRPO and Reward-Based RL}
+\textbf{Gap.} ECOS demonstrates that completion-level entropy flux is a superior diagnostic and control signal for preventing exploration collapse, but it has only been applied within the OPSD/ExOPSD distillation framework. Standard RL methods for LLMs---GRPO, PPO, REINFORCE---suffer from analogous entropy collapse where advantage-weighted updates can rapidly reduce policy diversity. These methods currently rely on coarse KL penalties or entropy bonuses that do not account for sequential, future-prefix effects.
+
+\textbf{Approach.} Adapt the entropy-flux decomposition (direct + indirect future-prefix effects) to the GRPO/PPO setting: at each policy gradient step, compute the completion-level entropy flux of the proposed update direction and constrain the step to satisfy a teacher-relative or reference-policy-relative entropy budget. For GRPO, this means evaluating how the group-relative advantage weighting would affect completion-level entropy before applying the update, and applying an exponential-tilt correction to the advantage weights when the budget is violated.
+
+\textbf{Feasibility.} The entropy gradient components ($G_{t+1}$, leave-one-out baselines) are already computed or easily derivable in standard RL training loops. The main research question is whether the first-order approximation remains accurate for the larger effective step sizes typical of RL (compared to distillation). Expected timeline: 3--4 months, requiring integration with existing GRPO/PPO codebases and evaluation on standard reasoning benchmarks.
+
+\subsection{Direction 2: Entropy-Calibrated Extrapolation for Diffusion LLM Denoising}
+\textbf{Gap.} Diffusion language models refine token predictions across multiple denoising steps, and the analogy to on-policy self-distillation is direct: each step acts as a ``teacher'' for the next. Reward-guided denoising (e.g., via classifier-free guidance or reward extrapolation) can similarly trigger mode collapse where the model converges to low-entropy deterministic outputs. No existing dLLM method provides a principled entropy-calibration mechanism during the denoising process.
+
+\textbf{Approach.} Apply ECOS-style calibration at each denoising step: compute the completion-level entropy flux of the reward-extrapolated denoising target, compare against a reference budget derived from the unguided denoising step, and apply exponential-tilt correction when the extrapolated step would excessively reduce sequence-level entropy. The distribution corridor concept (from DaRo) provides natural intermediate reference distributions against which to compute the entropy budget at each step.
+
+\textbf{Feasibility.} The denoising-step-to-loop-iteration analogy makes this a conceptually direct transfer. The challenge is that dLLMs update all positions simultaneously (unlike autoregressive token-by-token), requiring adaptation of the sequential future-prefix effect to a parallel-refinement setting. Expected timeline: 3--4 months.
+
+\subsection{Direction 3: Adaptive Extrapolation Strength via Online Entropy-Flux Monitoring}
+\textbf{Gap.} ECOS uses a fixed extrapolation strength $\omega$ that must be tuned per task (optimal values range from 0.05 to 0.20). The paper shows that the entropy flux provides 3.3 steps of advance warning before collapse, suggesting it could be used proactively to modulate $\omega$ during training rather than reactively calibrating individual targets.
+
+\textbf{Approach.} Implement an online $\omega$-scheduler that tracks the running average of completion-level entropy flux across training batches. When the average flux trends negative (indicating entropy compression), reduce $\omega$; when it trends positive or stable, increase $\omega$ toward a maximum. This creates a feedback loop: aggressive extrapolation when training is stable, automatic retreat when collapse approaches. The teacher-relative budget provides a natural scale for the adjustment rate.
+
+\textbf{Feasibility.} This is a lightweight extension requiring only an exponential moving average of the entropy flux signal, which ECOS already computes. The main research question is the control-theoretic stability of the feedback loop---oscillation between high and low $\omega$ must be avoided. Expected timeline: 1--2 months as an extension to the existing ECOS codebase, with validation on the same SciKnowEval/ToolUse benchmarks plus standard reasoning tasks.
+
+\section{Conclusion}
+ECOS provides a principled solution to exploration collapse in reward-extrapolated on-policy self-distillation through three key innovations: (1) completion-level entropy flux that decomposes into direct and indirect (future-prefix) effects, correctly capturing the sequential nature of collapse; (2) teacher-relative entropy budgets that self-calibrate without task-specific thresholds; and (3) exponential-tilt calibration that finds the minimal modification to violating targets. The result is simultaneously improved accuracy (+2--3 points over ExOPSD) and dramatically improved stability (2.8$\times$ variance reduction) with negligible overhead (1.5\% wall-clock). The completion-level entropy perspective---that current token choices propagate to destroy future exploration---is the paper's most transferable insight, applicable to any sequential generative model training regime where entropy management is critical.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{ecos2026}
+Huang, C., Zhang, H., Dai, R., Liu, K., Chu, X., Koniusz, P.
+\newblock ECOS: Exploration-Calibrated On-Policy Self-Distillation.
+\newblock \emph{arXiv preprint arXiv:2612.09310}, 2026.
+
+\bibitem{exopsd2026}
+Yang, Z., et al.
+\newblock Extrapolated On-Policy Self-Distillation for Reward-Guided Language Model Post-Training.
+\newblock \emph{arXiv preprint}, 2026.
+
+\bibitem{grpo2025}
+Shao, Z., et al.
+\newblock DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models.
+\newblock \emph{arXiv preprint arXiv:2402.03300}, 2024.
+
+\bibitem{flowdppo2026}
+Wang, Z., et al.
+\newblock Flow-DPPO: Divergence Proximal Policy Optimization for Flow Matching Models.
+\newblock \emph{arXiv preprint arXiv:2606.11025}, 2026.
+
+\bibitem{daro2026}
+Jiang, Z., Po, L.M., Hao, Y., Sun, X., Xu, X., Gong, G., Wang, Y., Chen, X.
+\newblock The True Teacher Is Data: Matching Diffusion Rollouts to Data Distributions.
+\newblock \emph{arXiv preprint arXiv:2612.05783}, 2026.
+
+\bibitem{schulman2017}
+Schulman, J., Wolski, F., Dhariwal, P., Radford, A., Klimov, O.
+\newblock Proximal Policy Optimization Algorithms.
+\newblock \emph{arXiv preprint arXiv:1707.06347}, 2017.
+
+\bibitem{trpo2015}
+Schulman, J., Levine, S., Abbeel, P., Jordan, M., Moritz, P.
+\newblock Trust Region Policy Optimization.
+\newblock \emph{Proceedings of ICML}, 2015.
+
+\end{thebibliography}
+
+\end{document}
