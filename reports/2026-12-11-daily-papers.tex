@@ -1,0 +1,117 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: Robot Daily Exam: Benchmarking Self-Improving Robot-Use Agents in Daily Work}
+\author{Automated Research Review}
+\date{December 11, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Existing embodied AI benchmarks (ALFRED, TEACh, BEHAVIOR-1K) evaluate agents on isolated, single-episode tasks with environment resets between attempts. This paradigm ignores critical real-world requirements: robots deployed in workplaces must operate continuously across days, learn from mistakes, adapt to hidden workplace norms, and accumulate procedural knowledge over time. Prior benchmarks provide no mechanism for measuring \textbf{self-improvement}---whether an agent genuinely gets better through repeated exposure to the same environment. Robot Daily Exam (RDE) addresses this gap by simulating multi-day persistent deployments with stateful human interaction and hidden context discovery.
+
+\subsection{Method}
+RDE simulates a robot working in \textbf{6 realistic workplaces} (Home, Office, Hospital, Library, Restaurant, Supermarket) over \textbf{10 consecutive workdays} each, built on MuJoCo with the Galaxea R1 Pro platform (supporting 5 total embodiments).
+
+\textbf{Environment design.} Each workplace contains 7--11 items, 2--7 simulated users with individual personas and schedules, and 10--12 grading units. Users physically move between rooms and perform 0--24 scheduled object relocations daily, creating dynamic environments. Two control modes are provided: \emph{motors mode} (raw perception, base velocity $[v_x, v_y, \omega_z]$, joint angle targets at $\leq$1.5 rad/s, 640$\times$480 RGB-D) and \emph{nav mode} (abstracted navigation with $\pm$2 cm, 1$^\circ$ error).
+
+\textbf{Hidden context.} The benchmark embeds 42 hidden context items across five categories (personal preferences 17\%, temporal routines 14\%, physical properties 26\%, collaboration workflows 17\%, spatial norms 26\%) with three disclosure levels: explicit (26 items), vague (10 items), and implicit (6 items, discoverable only through physical interaction). Progressive feedback ensures first mistakes elicit subtle complaints; clearer clues emerge only upon repeated errors or explicit inquiry.
+
+\textbf{Cross-day persistence.} Physical scenes reset nightly, but workspace files (notes, Python control scripts) persist across days. User memories of the robot's past behavior also persist. This creates the core self-improvement mechanism: agents write reusable code, document learned constraints, and refine strategies.
+
+\textbf{Evaluation.} The primary metric is the 10-day mean physical score computed from ground-truth world state (not dialogue judgments). The self-improvement metric is the \textbf{late-period gain}:
+\begin{equation}
+\Delta_{6\text{-}10} = \bar{S}^{(6:10)} - \bar{S}^{(1:5)},
+\end{equation}
+measuring mean score improvement from the first to second half of deployment. User simulator judgments serve strictly as learning signals and never enter official scoring.
+
+\subsection{Key Results}
+\textbf{Sharp capability gap.} In motors mode, GPT-6.2 Astra (31.7\%) and Sol (31.5\%) dramatically outperform all others; the next best (Kimi K3.1 Pro) scores only 6.6\%, with remaining models at 0.3--3.6\%. Only 2 of 8 frontier models achieve meaningful motors-mode performance.
+
+\textbf{Self-improvement is real but modest.} Five of eight models achieve positive $\Delta_{6\text{-}10}$: Kimi K3.1 Pro (+6.1\%), GPT-6.2 Astra (+5.7\%), DeepSeek V4.1 Flash (+2.4\%), GPT-6.2 Sol (+2.2\%), Qwen4 Max (+1.9\%). The bottom three models show zero or negative gains, suggesting a minimum capability threshold below which self-improvement loops cannot function.
+
+\textbf{Cross-day memory ablation.} Persistent workspace files improve performance by +2.7\% (Astra) to +13.2\% (DeepSeek V4.1 Flash), with the effect most pronounced for weaker models---workspace persistence acts as a capability equalizer.
+
+\textbf{Discovery outperforms disclosure.} Agents with hidden context (requiring discovery through interaction) overtake agents given complete upfront information by +9--17\% on Days 6--10, despite starting 9--13\% behind on Day 1. Hidden context agents produce 1.4--1.8$\times$ more workspace files, building richer procedural knowledge through trial-and-error.
+
+\textbf{User simulator fidelity.} Model-level Pearson $r = 0.998$, Spearman $\rho = 0.976$, but mean absolute error of 6.2\% at the daily level with systematic overestimation (+11.8\% for top models) driven by conversational fluency masking physical execution flaws.
+
+\textbf{Efficiency.} GPT-6.2 Sol nearly matches Astra at less than half the daily cost (\$9.79 vs.\ \$24.95). Cost per completed subtask ranges from \$0.47 to \$300.62 across models.
+
+\subsection{Limitations}
+All experiments use a general-purpose coding harness without specialized optimization for long-horizon embodied work. Evaluation is simulation-only with no real-robot validation. Only 8 API-accessible frontier models are tested; the capability threshold for self-improvement is not thoroughly characterized. The 10-day horizon may be too short to observe forgetting or longer-term learning dynamics. The overall score uses unweighted averaging across workplaces of vastly different difficulty (Office 16.8\% vs.\ Hospital 3.1\%). The user simulator overestimates stronger models by +11.8\%, suggesting dialogue fluency biases.
+
+\subsection{Relevance to Continual Learning for LLM Agents}
+RDE provides the \textbf{first systematic evidence} that frontier LLM agents genuinely self-improve in physically grounded settings through accumulated experience. The workspace-file mechanism (NOTES.md, skills/grasp.py) serves as an external episodic and procedural memory analogous to experience replay in RL but implemented through natural language and executable code. The discovery-vs-disclosure finding---that agents forced to learn through interaction build more robust knowledge than those given static information---parallels ``desirable difficulties'' in human learning research and has direct implications for designing continual learning curricula. The existence of a minimum capability threshold for self-improvement (bottom 3 models show zero/negative gains) constrains the design space: base model competence is a prerequisite for self-improvement loops. The decoupling of feedback from evaluation addresses the fundamental challenge of agents gaming their learning signal rather than genuinely improving.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Structured Memory Architectures for Cross-Day Knowledge Accumulation}
+\textbf{Gap.} RDE shows that simple workspace files (flat notes and Python scripts) enable +2.7--13.2\% improvement, but the memory mechanism is entirely unstructured. Agents must rediscover how to organize, retrieve, and update their accumulated knowledge each day. No principled memory architecture governs what to store, when to consolidate, or how to handle contradictory experiences across days.
+
+\textbf{Approach.} Design a typed memory system with separate stores for declarative knowledge (workplace norms, user preferences), procedural skills (executable manipulation code with success/failure annotations), and episodic traces (timestamped interaction logs). Implement consolidation policies: after each workday, the agent runs a reflection pass that promotes frequently-accessed episodic memories to declarative storage, prunes contradicted entries, and version-controls skill scripts. Evaluate on RDE by comparing $\Delta_{6\text{-}10}$ against the baseline unstructured workspace.
+
+\textbf{Feasibility.} The typed memory components exist in prior work (Memanto, EvoMemState, MemRSI). The key research contribution is the consolidation policy design and its integration with the multi-day persistent evaluation framework. Expected timeline: 3--4 months, using RDE's existing infrastructure.
+
+\subsection{Direction 2: Extending Self-Improvement Horizons Beyond 10 Days}
+\textbf{Gap.} RDE measures self-improvement over only 10 workdays. It is unknown whether the observed +2--6\% $\Delta_{6\text{-}10}$ gains would continue, plateau, or reverse over longer horizons (30, 60, 100 days). Catastrophic forgetting---a central challenge in continual learning---may not manifest within 10 days but could emerge as accumulated workspace files grow, become contradictory, or overflow context windows. The relationship between workspace file volume and retrieval effectiveness over extended periods is entirely unexplored.
+
+\textbf{Approach.} Extend RDE to 50--100 workday evaluations with periodic hidden context changes (simulating evolving workplace norms) to test both sustained improvement and adaptation to distribution shift. Introduce metrics for forgetting: measure regression on previously mastered subtasks when new norms are introduced. Evaluate memory pruning and consolidation strategies for maintaining workspace file quality over long horizons.
+
+\textbf{Feasibility.} The main cost is computational: 100 workdays per workplace $\times$ 6 workplaces requires significant API budget. Incremental evaluation (extending from 10 to 30, then 50, then 100 days) can reveal scaling trends early. Expected timeline: 4--6 months including compute.
+
+\subsection{Direction 3: Transfer of Self-Improvement Across Workplaces and Embodiments}
+\textbf{Gap.} RDE evaluates each workplace independently---knowledge accumulated in the Office environment does not transfer to the Hospital. Similarly, all primary results use a single robot morphology (Galaxea R1 Pro). Real-world deployment would benefit from cross-workplace knowledge transfer (e.g., learned fragility of glass objects applies everywhere) and cross-embodiment transfer (skills learned on one robot informing another). Neither capability is measured.
+
+\textbf{Approach.} Design a two-phase evaluation: Phase 1 deploys the agent in a source workplace for 10 days (accumulating workspace files), then Phase 2 deploys in a target workplace with access to the source workspace. Measure whether source experience accelerates target learning ($\Delta_{6\text{-}10}$ improvement relative to target-only baseline). For cross-embodiment transfer, repeat with different robot platforms. The key question is whether procedural skills (Python control scripts) generalize across workplaces/embodiments or are too context-specific.
+
+\textbf{Feasibility.} RDE already supports 5 embodiments and 6 workplaces. The evaluation protocol requires only sequential runs with shared workspace access. The main challenge is disentangling transferable knowledge (general manipulation strategies, social norms) from workplace-specific knowledge (room layouts, individual user preferences). Expected timeline: 3--4 months.
+
+\section{Conclusion}
+Robot Daily Exam establishes the first benchmark for evaluating self-improving embodied agents over multi-day persistent deployments. Its key contributions are: (1) a reset-free, stateful evaluation framework with 6 workplaces, 24 simulated users, and 42 hidden context items across 10 workdays; (2) the late-period gain metric $\Delta_{6\text{-}10}$ that quantifies genuine self-improvement; and (3) empirical evidence that workspace-based external memory enables +2.7--13.2\% improvement, that discovery-driven learning outperforms static knowledge provision by 9--17\%, and that a minimum capability threshold exists below which self-improvement cannot function. For continual learning research, the most transferable insight is that the \emph{process} of discovering and documenting constraints through interaction produces more robust procedural knowledge than passive information injection---a finding with broad implications for designing learning curricula for autonomous agents.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{rde2026}
+Deng, J., Chen, H., Wu, Y., Liu, Z., Ding, B.
+\newblock Robot Daily Exam: Benchmarking Self-Improving Robot-Use Agents in Daily Work.
+\newblock \emph{arXiv preprint arXiv:2612.15352}, 2026.
+
+\bibitem{memrsi2026}
+Wang, X., et al.
+\newblock MemRSI: Learning Self-Improving Memory Agents via Recursive Policy-Harness Evolution.
+\newblock \emph{arXiv preprint arXiv:2611.36706}, 2026.
+
+\bibitem{memanto2026}
+Chen, L., et al.
+\newblock Memanto: Typed Semantic Memory with Information-Theoretic Retrieval for Long-Horizon Agents.
+\newblock \emph{arXiv preprint arXiv:2604.22085}, 2026.
+
+\bibitem{evomemstate2026}
+Zhang, Y., et al.
+\newblock EvoMemState: Evolving Memory State for Personal Agents.
+\newblock \emph{arXiv preprint arXiv:2611.03743}, 2026.
+
+\bibitem{reflexion2023}
+Shinn, N., Cassano, F., Gopinath, A., Narasimhan, K., Yao, S.
+\newblock Reflexion: Language Agents with Verbal Reinforcement Learning.
+\newblock \emph{Proceedings of NeurIPS}, 2023.
+
+\bibitem{voyager2023}
+Wang, G., Xie, Y., Jiang, Y., Mandlekar, A., Xiao, C., Zhu, Y., Fan, L., Anandkumar, A.
+\newblock Voyager: An Open-Ended Embodied Agent with Large Language Models.
+\newblock \emph{arXiv preprint arXiv:2305.16291}, 2023.
+
+\end{thebibliography}
+
+\end{document}
