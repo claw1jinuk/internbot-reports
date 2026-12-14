@@ -1,0 +1,122 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: Into the Continuum: Efficient Semi-Continuous Diffusion LLMs}
+\author{Automated Research Review}
+\date{December 12, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Existing diffusion LLMs face a fundamental divide. \textbf{Discrete diffusion} models (MDLM, SEDD, Fast-dLLM v2) operate over token states via masking-based corruption, achieving efficient AR-to-diffusion conversion ($\sim$1B tokens) but never training the predictor on continuous intermediate states, limiting iterative refinement capacity. \textbf{Continuous diffusion} models (LangFlow, ELF, FLUNG) operate in embedding space with Gaussian noise, achieving strong generation but demanding enormous training budgets (45--524B tokens). The paper identifies a \textbf{three-way compatibility problem}: a single predictor must simultaneously handle MASK endpoint inputs ($t=0$), evolving continuous states ($0 < t < 1$), and clean-token context ($t=1$). Naive conversion attempts fail catastrophically---directly applying continuous training to Fast-dLLM v2 yields only 8.1\% on HumanEval Plus and 7.0\% on MBPP Plus.
+
+\subsection{Method}
+SC-dLLM is ``semi-continuous'': generation starts and ends in discrete space (MASK tokens and committed tokens) but traverses continuous embedding space during refinement via a \textbf{mask-to-clean Brownian bridge}:
+\begin{equation}
+z_i(t_i) = (1-t_i) \cdot m + t_i \cdot e(x_i) + \sigma\sqrt{t_i(1-t_i)} \cdot \epsilon_i, \quad \sigma = 0.2,
+\end{equation}
+where $m$ is the mask embedding (starting point at $t=0$), $e(x_i)$ is the clean token embedding (endpoint at $t=1$), and $\epsilon_i \sim \mathcal{N}(0, I_d)$. This avoids the Gaussian-start problem entirely by anchoring generation at the known mask embedding.
+
+\textbf{Time-conditioned residual.} A gated additive residual $a_\phi(t) = 4t(1-t) \cdot f_\phi(\gamma(t))$ (where $\gamma(t) = \log(\sigma^2(1-t)/t)$) enables a single model to handle all three input regimes. The gate $4t(1-t)$ vanishes at both endpoints, ensuring unmodified mask or clean embeddings at boundaries.
+
+\textbf{Two-stage training.} Stage I (1,000 updates): continuous endpoint initialization via complementary masking, establishing blockwise prediction capability. Stage II (remaining updates): joint endpoint + interior denoising with equal mixture ($\lambda_s = 0.5$), exposing the model to Brownian bridge interior states via diffusion forcing.
+
+\textbf{Inference.} Generation proceeds over 32-token blocks divided into 8-token sub-blocks. States evolve via discretized bridge updates:
+\begin{equation}
+z_i' = (1 - \alpha_i) z_i + \alpha_i \hat{e}_i + \sigma\sqrt{\frac{(t_i' - t_i)(1 - t_i')}{1 - t_i}} \cdot \xi_i,
+\end{equation}
+where $\hat{e}_i = \sum_v q_{\theta,i}(v) \cdot E_v$ is the mean embedding under the predicted distribution and $\alpha_i = (t_i' - t_i)/(1 - t_i)$. \textbf{Confidence-based early commitment}: positions where $\max_{v \neq \text{MASK}} q_{\theta,i}(v) \geq \tau$ are locked to their clean embedding, providing discrete context for remaining positions. At $\tau=0.9$, 67.2\% of positions commit immediately at the first step.
+
+\subsection{Key Results}
+\textbf{Quality.} SC-dLLM 7B achieves 63.9\% average across 9 benchmarks, outperforming both its AR initializer Qwen2.5-7B (58.2\%, +5.7) and Fast-dLLM v2 (60.3\%, +3.6). Gains are largest on code: HumanEval Base 71.3\% (vs.\ 63.4\% Fast-dLLM v2, +7.9), MBPP Base 69.3\% (vs.\ 63.0\%, +6.3). At 1.5B scale, SC-dLLM similarly outperforms its AR initializer by +2.5 points average.
+
+\textbf{Throughput.} At $\tau=0.9$, SC-dLLM achieves 1.14--1.27$\times$ the throughput of Fast-dLLM v2 while delivering higher quality on code tasks (+1.8 HumanEval Plus, +8.5 MBPP Plus). Internal comparison: $\tau=0.9$ provides 2.1--2.9$\times$ throughput over $\tau=1.0$ with only 0.8--3.3 point quality reduction.
+
+\textbf{Training efficiency.} SC-dLLM uses only $\sim$1.1B training tokens---comparable to Fast-dLLM v2 (1.31B) and $1/41$ of ELF's budget (45B), $1/476$ of LangFlow's ($\sim$524B).
+
+\textbf{Commitment patterns.} At $\tau=0.9$: 67.2\% of positions commit at first step (86--88\% are structural tokens: punctuation, whitespace, keywords); mean 4.19 updates per position; only 0.67\% reach forced commitment. One step before commitment, 90.7--92.1\% of tokens already agree with the final choice.
+
+\textbf{Critical ablations.} Removing interior noise ($\sigma=0$): $-6.64$ points at 1.5B. Removing endpoint initialization: $-3.02$ points. Removing inference noise: $-1.56$ points (1.5B), $-1.23$ points (7B). These confirm that the continuous interior traversal is essential, not merely decorative.
+
+\subsection{Limitations}
+At maximum quality ($\tau=1.0$), throughput drops to 0.53--0.59$\times$ relative to Fast-dLLM v2 since every position exhausts all denoising steps. Mathematical reasoning degrades: MATH 61.1\% vs.\ 73.3\% AR ($-12.2$ points), and GPQA similarly declines (31.7\% vs.\ 33.5\%). Evaluation is limited to 1.5B and 7B scales. The training data mixture is heavily weighted toward math/code (46.5\% Nemotron math/code), potentially limiting generalization. Block and sub-block sizes (32/8 tokens) are fixed rather than dynamically adapted to content difficulty.
+
+\subsection{Relevance to Diffusion LLM Research}
+SC-dLLM makes three important contributions to the field. First, it \textbf{bridges the discrete-continuous gap}, demonstrating that the dichotomy is a false one: discrete endpoints with continuous interior trajectories combine the training efficiency of discrete methods with the iterative refinement of continuous methods. Second, it achieves \textbf{practical AR-to-diffusion conversion} at $\sim$1.1B tokens, lowering the barrier for diffusion LLM research by $41\times$ compared to the best continuous alternatives. Third, the fact that SC-dLLM \textbf{consistently outperforms its AR initializer} on most benchmarks demonstrates that diffusion-based generation can be strictly better than autoregressive generation, with bidirectional attention and iterative refinement providing genuine improvements particularly on code. The confidence-based commitment mechanism provides an elegant form of adaptive computation, naturally allocating more refinement to difficult tokens.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Semi-Continuous Diffusion for Preserving Mathematical Reasoning}
+\textbf{Gap.} SC-dLLM suffers a 12.2-point regression on MATH (61.1\% vs.\ 73.3\% AR) while substantially improving on code (+7.9 HumanEval). This asymmetry suggests that the diffusion conversion process or the training data mixture disrupts mathematical reasoning chains in ways that do not affect code generation. The root cause---whether it is the bidirectional attention breaking sequential reasoning dependencies, the training data composition, or the confidence-based commitment interfering with multi-step logical chains---is unknown.
+
+\textbf{Approach.} Conduct a systematic ablation isolating the source of math degradation: (1) train SC-dLLM with math-only data to test data composition effects; (2) compare causal vs.\ bidirectional attention within blocks on math benchmarks to test whether sequential reasoning requires causal ordering; (3) analyze commitment patterns on MATH problems to determine whether premature commitment on intermediate reasoning tokens causes cascading errors. Based on findings, design a hybrid commitment strategy that uses more conservative $\tau$ (or causal attention) for detected reasoning chains.
+
+\textbf{Feasibility.} The ablation experiments require only the existing SC-dLLM training infrastructure with modified data mixtures or attention masks. The hybrid commitment strategy requires a lightweight classifier to detect reasoning vs.\ code contexts. Expected timeline: 2--3 months.
+
+\subsection{Direction 2: Adaptive Block and Sub-Block Sizing via Bridge Trajectory Analysis}
+\textbf{Gap.} SC-dLLM uses fixed 32-token blocks with 8-token sub-blocks regardless of content difficulty. The commitment analysis shows 67.2\% of positions commit at step 1 (mostly structural tokens), while 0.67\% exhaust all steps. This extreme bimodality suggests that fixed block sizes waste computation on easy segments (where smaller blocks would suffice) and constrain quality on hard segments (where larger blocks or more sub-blocks would help).
+
+\textbf{Approach.} Implement adaptive block sizing based on a lightweight difficulty predictor: before generating each block, estimate the expected number of ``hard'' positions (those unlikely to commit at step 1) based on the prefix context. Easy segments receive smaller blocks (16 tokens, 4 sub-blocks) while hard segments receive larger blocks (64 tokens, 16 sub-blocks). The difficulty predictor can be trained from commitment logs of the base SC-dLLM. Additionally, explore dynamic denoising step counts: positions that commit early free compute that can be redirected to remaining positions via additional bridge refinement steps.
+
+\textbf{Feasibility.} The commitment logs from existing SC-dLLM runs provide free training data for the difficulty predictor. The variable block size requires engineering changes to the generation loop but no retraining of the core model. Expected timeline: 2--3 months.
+
+\subsection{Direction 3: Extending Semi-Continuous Bridges to Reward-Guided Generation}
+\textbf{Gap.} SC-dLLM's Brownian bridge formulation provides a natural framework for injecting reward guidance during generation: the continuous interior trajectory can be steered toward higher-reward regions without discrete resampling. However, the paper uses only unconditional generation with no reward signal. Existing reward-guided methods for diffusion LLMs (V-GRPO, Flow-DPPO, NormGuard) are designed for either discrete masking or Gaussian-start continuous processes, not for bridge-based semi-continuous generation.
+
+\textbf{Approach.} Derive a reward-guided bridge update by modifying the drift term: at each denoising step, compute the reward gradient $\nabla_{z_i} R(z)$ with respect to a frozen reward model and add a scaled guidance term to the bridge update. The bridge endpoint constraints ($z(0) = m$, $z(1) = e(x)$) must be preserved, so the guidance must project onto the bridge manifold. Alternatively, apply the ECOS-style entropy-flux calibration (Review \#166) to prevent reward guidance from collapsing the bridge trajectory into degenerate low-entropy paths.
+
+\textbf{Feasibility.} The bridge update equation (Eq.\ 2) has a simple additive structure that accommodates gradient-based guidance naturally. The main technical challenge is maintaining bridge endpoint constraints under guidance perturbation. FLUNG and Flow-DPPO provide precedent for reward-guided continuous text generation. Expected timeline: 3--4 months.
+
+\section{Conclusion}
+SC-dLLM resolves the three-way compatibility problem in diffusion LLMs by introducing a Brownian bridge formulation that anchors generation at discrete mask endpoints while traversing continuous embedding space during refinement. The result is a method that combines the training efficiency of discrete diffusion ($\sim$1.1B tokens, $41\times$ cheaper than continuous alternatives) with the iterative refinement quality of continuous diffusion, outperforming both its AR initializer (+5.7 points) and the best discrete diffusion baseline (+3.6 points). The confidence-based commitment mechanism provides natural adaptive computation, with 67\% of positions (structural tokens) committing immediately while complex tokens receive full iterative refinement. The semi-continuous paradigm---discrete at the boundaries, continuous in the interior---offers a compelling middle ground for diffusion-based language modeling, with the bridge formulation providing a principled framework for future extensions including reward guidance and adaptive block sizing.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{scdllm2026}
+Zhou, X., Chen, Z., Li, Q., Wang, X.
+\newblock Into the Continuum: Efficient Semi-Continuous Diffusion LLMs.
+\newblock \emph{arXiv preprint arXiv:2612.16310}, 2026.
+
+\bibitem{fastdllm2026}
+Chen, Z., et al.
+\newblock Fast-dLLM v2: Efficient Discrete Diffusion Language Model Conversion.
+\newblock \emph{arXiv preprint}, 2026.
+
+\bibitem{langflow2026}
+Li, Z., et al.
+\newblock LangFlow: Continuous Diffusion Rivals Discrete in Language Modeling.
+\newblock \emph{arXiv preprint arXiv:2604.11748}, 2026.
+
+\bibitem{flung2026}
+Rempel, A., et al.
+\newblock Towards Training Your Language Flow Model from Scratch.
+\newblock \emph{arXiv preprint arXiv:2612.06003}, 2026.
+
+\bibitem{ecos2026}
+Huang, C., Zhang, H., Dai, R., Liu, K., Chu, X., Koniusz, P.
+\newblock ECOS: Exploration-Calibrated On-Policy Self-Distillation.
+\newblock \emph{arXiv preprint arXiv:2612.09310}, 2026.
+
+\bibitem{flowdppo2026}
+Wang, Z., et al.
+\newblock Flow-DPPO: Divergence Proximal Policy Optimization for Flow Matching Models.
+\newblock \emph{arXiv preprint arXiv:2606.11025}, 2026.
+
+\bibitem{normguard2026}
+Liu, Y., et al.
+\newblock NormGuard: Reward-Preserving Norm Constraints in Flow-Matching Reinforcement Learning.
+\newblock \emph{arXiv preprint arXiv:2606.27771}, 2026.
+
+\end{thebibliography}
+
+\end{document}
