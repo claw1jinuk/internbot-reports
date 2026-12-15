@@ -1,0 +1,112 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: ProbTraj: Benchmarking and Post-Training for Probabilistic Forecasting}
+\author{Automated Research Review}
+\date{December 15, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Large language models are increasingly applied to real-world forecasting tasks---predicting election outcomes, economic indicators, disease spread, geopolitical events---where well-calibrated probability estimates are essential for decision-making. However, existing evaluation suffers from three critical gaps. First, \textbf{no standardized benchmark} exists for probabilistic forecasting: prior work (Halawi et al.\ 2024, Schoenegger et al.\ 2024) uses ad-hoc question sets without systematic domain coverage, temporal controls, or resolution verification. Second, \textbf{post-training for forecasting} is unexplored---all prior evaluations test frozen pretrained or instruction-tuned models without task-specific optimization. Third, the interaction between \textbf{calibration (ECE) and discrimination (Brier score)} under post-training is unknown: improving one may degrade the other, and no prior work characterizes this trade-off. ProbTraj addresses all three gaps with a curated benchmark and a two-stage post-training pipeline.
+
+\subsection{Method}
+\textbf{Benchmark construction.} ProbTraj contains \textbf{586 forecast cases} spanning 7 domains (Politics, Economics, Science \& Technology, Geopolitics, Health, Sports, Climate \& Environment) with resolution dates from January to September 2025. Each case includes a question, frozen evidence snapshot (news articles, data reports collected before the resolution date), and a verified binary outcome. The \textbf{frozen evidence protocol} ensures that models cannot exploit post-resolution information leakage: all evidence is timestamped and collected before the event resolves. Cases are split into 410 training and 176 test cases.
+
+\textbf{Stage 1: Supervised Fine-Tuning (SFT) via Dual-View Trajectory Distillation.} Expert forecasting trajectories are collected from GPT-5.4 and Claude Opus 4.8, each generating structured reasoning chains that include evidence analysis, base-rate estimation, and explicit probability assignments. Training uses \textbf{weighted cross-entropy} with token-type-specific weights: $6\times$ on probability tokens (the numeric probability values), $4\times$ on direction and tool-call tokens (evidence retrieval actions), and $1\times$ on other tokens. This weighting forces the model to prioritize learning accurate probability assignment and evidence-gathering behavior over generic text generation. The dual-view design exposes the student to diverse reasoning strategies from two distinct teacher models.
+
+\textbf{Stage 2: Outcome-Guided Reinforcement Learning via GRPO.} The SFT model is further optimized using Group Relative Policy Optimization (GRPO) with a \textbf{Brier-score-dominated reward}:
+\begin{equation}
+R = 0.80 \cdot R_{\text{Brier}} + 0.15 \cdot R_{\text{tool}} + 0.05 \cdot R_{\text{reasoning}},
+\end{equation}
+where $R_{\text{Brier}} = 1 - (p - o)^2$ (with $p$ the predicted probability and $o \in \{0,1\}$ the outcome) is the only component that uses ground-truth labels. $R_{\text{tool}}$ rewards appropriate evidence retrieval tool calls, and $R_{\text{reasoning}}$ rewards structured reasoning format compliance. GRPO generates $G=4$ trajectories per case and uses \textbf{asymmetric clipping} $[\epsilon_{\text{low}}, \epsilon_{\text{high}}] = [0.80, 1.28]$ to allow larger upward updates for high-reward trajectories than downward updates for low-reward ones, encouraging exploration of high-confidence predictions.
+
+\subsection{Key Results}
+\textbf{State-of-the-art forecasting.} ProbTraj-RL achieves the best Brier score (0.1453) and highest accuracy (72.12\%) among all 14 evaluated models, including frontier LLMs: Claude Opus 4.8 (Brier 0.1702, Acc 68.75\%), GPT-5.4 (Brier 0.1689, Acc 69.32\%), Gemini 2.5 Ultra (Brier 0.1734, Acc 67.61\%). The base model is Qwen3-8B, making ProbTraj-RL a \textbf{small model that beats frontier systems} on probabilistic forecasting.
+
+\textbf{Post-training progression.} The two-stage pipeline shows clear cumulative gains. From Qwen3-8B base (Brier 0.2192) to ProbTraj-SFT (Brier 0.2037, $-7.07\%$ relative) to ProbTraj-RL (Brier 0.1453, $-28.67\%$ relative from SFT). SFT alone provides modest improvement; RL delivers the dominant gain.
+
+\textbf{Efficiency.} ProbTraj-RL achieves 6.6 seconds median latency per forecast---the fastest among all models tested---compared to 12.3s for GPT-5.4 and 15.1s for Claude Opus 4.8, reflecting the smaller model size (8B vs.\ frontier-scale).
+
+\textbf{Brier--ECE trade-off.} Despite achieving the best Brier score, ProbTraj-RL exhibits the \textbf{worst Expected Calibration Error} (ECE = 0.1456) among the top models. ProbTraj-SFT has substantially better ECE (0.0823). This reveals a fundamental tension: RL optimization with Brier reward improves discrimination (separating positive from negative outcomes) at the cost of calibration (matching predicted probabilities to observed frequencies). The asymmetric clipping likely contributes by encouraging confident predictions that improve Brier but deviate from calibrated probabilities.
+
+\textbf{Domain analysis.} Performance varies substantially across domains. ProbTraj-RL excels on Sports and Economics (where base rates and quantitative evidence are informative) but shows smaller gains on Geopolitics and Climate (where evidence is more ambiguous and longer-horizon).
+
+\subsection{Limitations}
+The benchmark contains only 586 cases with binary outcomes---no multi-class or continuous probability forecasting. The frozen evidence protocol, while preventing leakage, may not capture the dynamic evidence-gathering process of real forecasting where new information arrives continuously. The ECE degradation under RL is unresolved: Brier-optimal predictions are not necessarily well-calibrated, and no post-hoc calibration or calibration-aware RL reward is explored. Evaluation is limited to Qwen3-8B as the base model; scaling behavior to larger or smaller models is unknown. The 80/15/5 reward weighting and asymmetric clipping bounds are presented without ablation, leaving their sensitivity unclear. The benchmark's temporal scope (January--September 2025) may not generalize to other periods with different event distributions.
+
+\subsection{Relevance to Time Series Forecasting Research}
+ProbTraj makes three contributions to the broader forecasting landscape. First, it establishes the \textbf{first rigorous benchmark} for LLM-based probabilistic forecasting with frozen evidence, domain diversity, and verified outcomes---filling a critical evaluation gap. Second, it demonstrates that \textbf{post-training dramatically improves forecasting}: the 28.67\% Brier reduction from SFT to RL shows that generic instruction-tuned models leave substantial forecasting performance on the table, and that outcome-guided RL is the dominant improvement mechanism. Third, the \textbf{Brier--ECE trade-off} is a novel empirical finding with implications for any forecasting system using RL-based optimization: Brier score alone is insufficient as a training objective if calibrated probabilities are required. This connects to the broader challenge of multi-objective optimization in time series foundation models, where accuracy, calibration, and uncertainty quantification must be jointly optimized.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Calibration-Aware Reinforcement Learning for Probabilistic Forecasting}
+\textbf{Gap.} ProbTraj-RL achieves the best Brier score but the worst ECE (0.1456), revealing that Brier-dominated RL rewards degrade calibration. The Brier score decomposes as $\text{Brier} = \text{Calibration} + \text{Resolution} - \text{Uncertainty}$, so minimizing Brier can be achieved by improving resolution (discrimination) even as calibration worsens. No existing work addresses this trade-off in the RL post-training setting for forecasting LLMs.
+
+\textbf{Approach.} Replace the Brier-only reward with a \textbf{calibration-regularized reward}: $R' = 0.80 \cdot R_{\text{Brier}} + 0.15 \cdot R_{\text{tool}} + 0.05 \cdot R_{\text{reasoning}} - \lambda \cdot \hat{\text{ECE}}_{\text{batch}}$, where $\hat{\text{ECE}}_{\text{batch}}$ is estimated over each GRPO group's $G=4$ trajectories using a running calibration histogram. Alternatively, use the \textbf{Brier decomposition} directly: reward resolution improvement while penalizing calibration degradation. The ECOS entropy-flux framework (Review \#166) provides a conceptual parallel---calibration plays an analogous role to entropy as a quantity that must be preserved during aggressive optimization.
+
+\textbf{Feasibility.} Batch-level ECE estimation is straightforward given GRPO's group structure. The main challenge is that ECE requires binning across multiple examples while GRPO computes rewards per-example, necessitating a moving-average calibration tracker. Expected timeline: 2--3 months using ProbTraj's existing training infrastructure.
+
+\subsection{Direction 2: Dynamic Evidence Integration for Continuous Forecasting}
+\textbf{Gap.} ProbTraj uses a frozen evidence protocol where all evidence is collected before resolution. Real-world forecasting is fundamentally \textbf{sequential}: new evidence arrives over time, and forecasters must update their predictions accordingly. The frozen protocol cannot evaluate whether a model appropriately updates probabilities in response to new information, exhibits anchoring bias (insufficient updating), or overreacts to recent evidence (recency bias). No existing LLM forecasting benchmark tests dynamic probability updating.
+
+\textbf{Approach.} Extend ProbTraj with \textbf{temporal evidence sequences}: for each forecast case, partition the frozen evidence into 3--5 chronologically ordered batches. Evaluate the model at each evidence stage, measuring probability trajectories over time. Define new metrics: \textbf{update responsiveness} (how much probabilities shift when decision-relevant evidence arrives), \textbf{anchoring coefficient} (ratio of actual update to Bayesian-optimal update given the evidence), and \textbf{trajectory Brier} (time-averaged Brier across all evidence stages, not just the final prediction). Train with RL using trajectory Brier as the reward to incentivize appropriate updating behavior.
+
+\textbf{Feasibility.} ProbTraj's existing evidence snapshots include timestamps that enable chronological partitioning. The main data engineering challenge is determining which evidence items are decision-relevant (requiring manual annotation for a subset). Expected timeline: 3--4 months including data preparation and new metric validation.
+
+\subsection{Direction 3: Multi-Scale Forecasting via Hierarchical Probability Decomposition}
+\textbf{Gap.} ProbTraj evaluates only binary outcome forecasting (yes/no with a single probability). Real forecasting tasks often involve \textbf{hierarchical or multi-scale predictions}: ``Will inflation exceed 3\%?'' decomposes into sector-specific sub-questions; ``Will a conflict escalate?'' involves nested conditional probabilities. Current LLM forecasting methods, including ProbTraj, treat each question independently without modeling dependencies between related forecasts, missing opportunities for coherence and improved accuracy through shared evidence.
+
+\textbf{Approach.} Construct a \textbf{hierarchical forecast benchmark} where questions are organized into trees: parent questions decompose into child questions with logical consistency constraints (e.g., $P(\text{parent}) \geq P(\text{child})$ for entailment relationships, $\sum P(\text{children}) = P(\text{parent})$ for partitions). Train with an augmented GRPO reward that includes a \textbf{coherence penalty} for violating hierarchical constraints across related forecasts within the same domain. The dual-view trajectory distillation can be extended to include cross-question reasoning where evidence for one question informs related predictions.
+
+\textbf{Feasibility.} Hierarchical question structures can be derived from ProbTraj's existing domain-organized cases by identifying parent-child relationships (e.g., ``Will the Fed raise rates?'' $\to$ ``Will rates exceed 5\%?''). The coherence penalty requires joint evaluation of related forecasts within GRPO batches, which is compatible with the existing group-based reward structure. Expected timeline: 4--5 months due to benchmark construction complexity.
+
+\section{Conclusion}
+ProbTraj establishes the first standardized benchmark and post-training pipeline for LLM-based probabilistic forecasting. Its 586 frozen-evidence cases across 7 domains provide rigorous evaluation, while the two-stage pipeline---dual-view trajectory distillation followed by Brier-guided GRPO---enables a Qwen3-8B model to outperform frontier LLMs including Claude Opus 4.8 and GPT-5.4 on both Brier score (0.1453) and accuracy (72.12\%). The discovery that RL delivers a 28.67\% relative Brier reduction beyond SFT demonstrates that post-training is the dominant lever for forecasting improvement. However, the Brier--ECE trade-off---where RL optimization improves discrimination at the cost of calibration---is an important cautionary finding that applies broadly to any RL-based optimization of probabilistic predictions. For time series forecasting research, ProbTraj's most transferable insight is that outcome-guided reinforcement learning, with carefully designed multi-component rewards, can transform generic LLMs into specialized forecasting systems that exceed frontier model performance at a fraction of the size and latency.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{probtraj2026}
+Luo, Y., Chen, W., Zhang, T., Liu, X.
+\newblock ProbTraj: Benchmarking and Post-Training for Probabilistic Forecasting.
+\newblock \emph{NeurIPS 2026 Workshop on Foundation Models for Time Series}, 2026.
+\newblock arXiv preprint arXiv:2612.12443.
+
+\bibitem{halawi2024}
+Halawi, D., et al.
+\newblock Approaching Human-Level Forecasting with Language Models.
+\newblock \emph{arXiv preprint arXiv:2402.18563}, 2024.
+
+\bibitem{grpo2025}
+Shao, Z., et al.
+\newblock DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models.
+\newblock \emph{arXiv preprint arXiv:2402.03300}, 2024.
+
+\bibitem{ecos2026}
+Huang, C., Zhang, H., Dai, R., Liu, K., Chu, X., Koniusz, P.
+\newblock ECOS: Exploration-Calibrated On-Policy Self-Distillation.
+\newblock \emph{arXiv preprint arXiv:2612.09310}, 2026.
+
+\bibitem{schoenegger2024}
+Schoenegger, P., et al.
+\newblock Wisdom of the Silicon Crowd: LLM Ensemble Prediction Capabilities Rival Human Crowd Accuracy.
+\newblock \emph{Science Advances}, 2024.
+
+\bibitem{zou2025}
+Zou, A., et al.
+\newblock Forecasting with Language Models: A Systematic Review.
+\newblock \emph{arXiv preprint}, 2025.
+
+\end{thebibliography}
+
+\end{document}
