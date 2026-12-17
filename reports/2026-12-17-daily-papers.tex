@@ -1,0 +1,114 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: AstroWM: Recursive World Modeling for Astronomical Transient Forecasting}
+\author{Automated Research Review}
+\date{December 17, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Astronomical transient forecasting---predicting the future brightness evolution (light curves) of events such as supernovae and tidal disruption events---poses unique challenges for time series modeling. Unlike standard forecasting settings, astronomical observations arrive at \textbf{irregular intervals} dictated by telescope scheduling, weather, and sky visibility; each observation comprises \textbf{heterogeneous modalities} (photometric flux with uncertainties, cutout images, observing-condition metadata, and static host-galaxy context); and the observation history \textbf{grows unboundedly} as monitoring continues over weeks or months. Furthermore, predictions must be \textbf{conditional}: the model must forecast what will be observed given a specific future time, passband, and observing configuration, with \textbf{calibrated uncertainty estimates} for downstream decision-making. Existing recurrent forecasting models (ODE-RNN, Neural Flows) handle irregular sampling but lack structured memory management for growing histories, while standard time series foundation models assume regular grids. AstroWM reframes transient forecasting as a \textbf{world modeling} problem---analogous to environment models in reinforcement learning (e.g., DreamerV3), but replacing agent actions with observation timing and measurement configuration.
+
+\subsection{Method}
+\textbf{Recursive update-predict loop.} AstroWM alternates between two stages. The \emph{representation update} stage incorporates a new observation into the latent state: $s_i = p_\theta(s_i \mid o_{\leq i})$. The \emph{dynamics prediction} stage forecasts the future latent state conditioned on elapsed time: $\hat{s}_{i+1} = q_\phi(\hat{s}_{i+1} \mid s_i, \Delta)$, where $\Delta$ is the time gap to the next observation. This differs from DreamerV3 in that conditioning is on elapsed time and observing configuration rather than agent actions.
+
+\textbf{Five-stream heterogeneous encoder.} Each observation is encoded by dedicated modules: (1)~an MLP for photometric flux and uncertainty, (2)~a CNN for stacked $3 \times 63 \times 63$ cutout images (science, reference, difference), (3)~logarithmic Fourier features with linear projection for elapsed time, (4)~an MLP for observing configuration (passband, seeing, limiting magnitude, exposure time), and (5)~a CNN+MLP for static host-galaxy context (Pan-STARRS1 $g/r/z$ images and catalog attributes). The first four per-observation streams are fused via a linear layer with layer normalization into a record state $m_i^F$.
+
+\textbf{Dual-timescale memory reconfiguration.} This is the paper's key architectural contribution:
+\begin{itemize}
+    \item \emph{Short-term buffering}: A transformer encoder processes the $l{-}1$ most recent fused record states, capturing fine-grained local temporal structure: $m_i^S = f_s(m_{i-l+1}^F, \ldots, m_i^F)$.
+    \item \emph{Long-term consolidation}: A bounded-dimension memory vector $m_i^L$ is maintained via two learned policies. \textbf{Surprise-gated writing} computes $g_i = 1 - (1 + r_i)^{-\kappa}$, where $r_i$ is the log-likelihood gap between observed and predicted flux and $\kappa$ is learnable---surprising observations are written more strongly. \textbf{Time-aware forgetting} uses $a_i = 1 - \exp(-\Delta / \tau)$ with learnable decay timescale $\tau$---longer observation gaps cause more forgetting. The update rule is: $m_i^L = (1 - g_i)(1 - a_i)\, m_{i-1}^L + g_i\, m_i^F$.
+\end{itemize}
+The final state combines predicted state, both memories, and static context via an MLP: $s_i = p_\theta(\hat{s}_i, m_i^S, m_i^L, e)$.
+
+\textbf{Output distribution.} Flux predictions use a \textbf{mixture of three Student-$t$ distributions}, providing heavier tails than Gaussian mixtures for robust uncertainty quantification with astronomical outliers.
+
+\textbf{Self-consistency regularization.} Two auxiliary losses regularize the dynamics model. \emph{Next-hop prediction} trains $q_\phi$ to match observed state transitions with stop-gradient on both source and target: $\mathcal{L}_\text{nhp} = \|q_\phi(\text{sg}(s_i), \Delta) - \text{sg}(s_{i+1})\|_2^2$. \emph{Multi-hop invariance} enforces the semigroup property of time evolution: $\mathcal{L}_\text{mhi} = \|q_\phi(s_i, \Delta) - q_\phi(q_\phi(s_i, \rho\Delta), (1{-}\rho)\Delta)\|_2^2$ with $\rho \sim U(0.2, 0.8)$. The paper proves that zero residual on this loss implies the full semigroup law $q_\phi(q_\phi(s, a), b) = q_\phi(s, a{+}b)$, and provides error propagation bounds showing the loss controls how quickly prediction errors grow with horizon length.
+
+\textbf{Training.} Single A100 GPU, batch size 8, up to 60 epochs with early stopping (10 patience). Muon optimizer (lr $7.5 \times 10^{-3}$) for most parameters, AdamW (lr $10^{-3}$) for the remainder, both with cosine annealing.
+
+\subsection{Key Results}
+\textbf{Benchmark.} The paper introduces a comprehensive benchmark using Zwicky Transient Facility (ZTF) data: 4,641 transients, 124,097 observations, temporally split (train: 2018--2022, val: 2023, test: 2024--2026) to prevent leakage. Four tasks are defined: (1)~world model pretraining (flux forecasting), (2)~time-to-peak prediction for Type Ia supernovae, (3)~detectability window estimation, and (4)~color evolution forecasting. Twenty-one baselines span photometry-only models (ODE-RNN, Neural Flows, ATAT, SELDON, MOSES), multimodal models (I-JEPA, BTSbot, DreamerV3, ORACLE-2O), and task-specific methods.
+
+\textbf{State-of-the-art on all tasks.} On the main world model task, AstroWM achieves NLL~$=3.51$ ($-6.3\%$ vs.\ ATAT's $3.73$), RMSE~$=114.69$~nMgy ($-7.1\%$), and CRPS~$=11.46$~nMgy ($-13.8\%$). On time-to-peak prediction, CRPS~$=0.908$~days ($-8.6\%$ vs.\ ATAT). On detectability, IBS~$=0.020$ ($-65.0\%$ vs.\ best task-specific baseline). On color evolution, CRPS~$=0.108$~mag ($-12.9\%$ vs.\ ATAT). Downstream tasks use \textbf{frozen representations with linear probes}, demonstrating strong transfer learning---the pretrain-then-probe paradigm of foundation models applied to astronomical time series.
+
+\textbf{Ablation highlights.} Removing long-term consolidation degrades NLL by $+8.3\%$ and RMSE by $+11.7\%$. Shuffling surprise-gated writing causes the largest RMSE degradation ($+25.9\%$), confirming that selective memory writing is critical. Removing transient images hurts RMSE by $+13.3\%$. The multi-hop invariance loss reduces the latent consistency gap from $8.29$ to $4.63$ at 30-day horizons.
+
+\subsection{Limitations}
+The benchmark uses only ZTF data; generalization to other surveys (e.g., LSST/Vera Rubin) is untested. Only bright transients from the BTS catalog are evaluated---performance on fainter or unclassified events is unknown. Several architectural details are undisclosed (latent dimension, buffer length, loss weights, parameter count), limiting reproducibility. No comparison with general-purpose time series foundation models (TimesFM, Chronos, MOIRAI) is provided, leaving unclear how domain-specific world modeling compares to domain-agnostic approaches. The dataset is moderate scale (4,641 transients); scaling behavior is not studied. Code and data are listed as ``coming soon.''
+
+\subsection{Relevance to Time Series Forecasting Research}
+AstroWM makes three contributions to the broader forecasting landscape. First, the \textbf{dual-timescale memory} with surprise-gated writing and time-aware forgetting provides a principled solution for irregularly-sampled time series with growing histories---a challenge shared by clinical monitoring, IoT sensor networks, and financial event streams. Second, the \textbf{multi-hop invariance regularization} enforcing the semigroup property of learned dynamics offers a general technique for any continuous-time forecasting model: it provides formal error propagation bounds and demonstrably improves long-horizon predictions. Third, the \textbf{pretrain-then-probe paradigm} demonstrates that world model pretraining on raw forecasting data can yield representations that transfer to diverse downstream tasks via simple linear probes, paralleling the foundation model approach but for irregular multimodal time series. The world modeling framing itself---conditioning predictions on \emph{when} and \emph{how} future observations will be made---is a conceptual advance applicable to any domain where measurement conditions vary (e.g., medical diagnostics, environmental monitoring).
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Semigroup-Regularized Dynamics for General Time Series Foundation Models}
+\textbf{Gap.} AstroWM's multi-hop invariance loss enforces the semigroup property $q_\phi(q_\phi(s, a), b) = q_\phi(s, a{+}b)$ and demonstrably reduces long-horizon prediction error (latent consistency gap: $8.29 \to 4.63$ at 30 days). However, this regularization is only evaluated in the domain-specific astronomical setting. General time series foundation models (TimesFM, Chronos, MOIRAI, Toto~2.0) operate on regular grids and do not exploit continuous-time dynamics with semigroup structure. Whether this regularization transfers to and improves large-scale foundation models for time series is unknown.
+
+\textbf{Approach.} Adapt the multi-hop invariance loss for continuous-time latent dynamics within a time series foundation model. Specifically, replace the discrete step-by-step autoregressive prediction with a continuous-time dynamics module $q_\phi(s, \Delta)$ that maps latent states forward by arbitrary time intervals. Train with the standard forecasting objective augmented by $\mathcal{L}_\text{mhi}$ using random split ratios $\rho$. Evaluate on standard benchmarks (Monash, ETT, Weather) measuring both point accuracy and multi-horizon consistency---a new metric quantifying whether predictions at horizon $H$ match the composition of predictions at $H/2$ and $H/2$. Compare against TimesFM and Chronos baselines on both regular and irregularly-sampled variants of these benchmarks.
+
+\textbf{Feasibility.} The multi-hop invariance loss is a simple MSE penalty requiring only two forward passes of the dynamics model per training step. The computational overhead is modest ($<15\%$ estimated). The main challenge is integrating continuous-time dynamics into architectures designed for discrete tokens (Chronos) or patched embeddings (TimesFM). Expected timeline: 3--4 months using existing foundation model codebases.
+
+\subsection{Direction 2: Surprise-Gated Memory for Streaming Time Series with Non-Stationary Regimes}
+\textbf{Gap.} AstroWM's surprise-gated writing mechanism ($g_i = 1 - (1 + r_i)^{-\kappa}$) selectively consolidates surprising observations into long-term memory, providing a bounded-memory solution for growing observation histories. The ablation shows this is critical (shuffling gates degrades RMSE by $+25.9\%$). However, this mechanism is only evaluated for astronomical transients, which have a characteristic rise-peak-decline structure. Time series in other domains---financial markets, clinical monitoring, industrial IoT---exhibit more diverse non-stationary behaviors including regime switches, level shifts, and volatility clustering. Whether surprise-gated memory generalizes to these patterns is unexplored.
+
+\textbf{Approach.} Extract the dual-timescale memory module (short-term transformer buffer + surprise-gated long-term consolidation) as a \textbf{domain-agnostic memory layer} that can be inserted into any sequential time series model. Evaluate on streaming forecasting benchmarks with known regime changes: (1)~synthetic data with controlled change points, (2)~financial time series with volatility regimes (realized volatility datasets), and (3)~clinical time series with patient state transitions (MIMIC-IV, eICU). Compare against standard approaches for non-stationary time series: sliding window, exponential smoothing state space models (ETS), and adaptive normalization (RevIN, DAIN). Key evaluation: whether the surprise gate learns to detect regime boundaries and selectively retain pre/post-change information.
+
+\textbf{Feasibility.} The memory module is architecturally simple (learnable gate + exponential decay) and can be implemented as a drop-in layer. The main challenge is defining appropriate ``surprise'' metrics for different data types---AstroWM uses flux NLL, but financial or clinical data may require different formulations. Expected timeline: 2--3 months for the modular implementation and benchmark evaluation.
+
+\subsection{Direction 3: Conditional Forecasting Foundation Models with Measurement-Aware Prediction}
+\textbf{Gap.} AstroWM introduces an underexplored forecasting paradigm: \textbf{measurement-conditional prediction}, where the model forecasts not just ``what will happen at time $t$'' but ``what will be \emph{observed} at time $t$ under measurement conditions $c$'' (passband, instrument, observing quality). This is fundamentally different from standard forecasting which assumes the measurement process is transparent. In practice, many real-world forecasting domains involve measurement-dependent observations: medical lab tests have different assays with varying precision, environmental sensors have instrument-specific noise characteristics, and financial data aggregation varies by source. No existing time series foundation model conditions on measurement configuration.
+
+\textbf{Approach.} Design a \textbf{measurement-aware forecasting framework} that extends time series foundation models with an explicit measurement model. Decompose the prediction into two stages: (1)~a latent dynamics model predicting the true underlying state, and (2)~a measurement model mapping latent states to observed values conditioned on measurement configuration (instrument type, precision, sampling rate). Train on multi-source datasets where the same underlying process is observed through different measurement channels---e.g., the same patient monitored by different lab equipment, or the same financial instrument observed at different frequencies. Evaluate whether the measurement-aware model improves cross-instrument transfer and enables ``what-if'' queries (``what would this measurement look like on a different instrument?'').
+
+\textbf{Feasibility.} The two-stage architecture (dynamics + measurement model) is well-established in state-space models and Kalman filtering. The novelty is integrating this into neural time series foundation models at scale. Multi-source medical datasets (MIMIC-IV with lab metadata, UK Biobank) provide natural training data. Expected timeline: 4--5 months due to multi-source data preparation and the need for careful evaluation of cross-instrument generalization.
+
+\section{Conclusion}
+AstroWM reframes astronomical transient forecasting as a recursive world modeling problem, introducing three technical innovations with broader applicability: dual-timescale memory reconfiguration with surprise-gated writing and time-aware forgetting for growing irregular time series; multi-hop invariance regularization enforcing the semigroup property of learned dynamics for improved long-horizon stability; and conditional prediction on measurement configuration rather than just time. The model achieves state-of-the-art across all four benchmark tasks (up to $65\%$ improvement on detectability estimation) while using frozen pretrained representations with linear probes for downstream transfer---demonstrating the foundation model paradigm for irregular multimodal time series. For the time series forecasting community, AstroWM's most transferable insights are that (1)~semigroup-regularized continuous-time dynamics provide formal guarantees on error propagation, (2)~surprise-gated memory offers a principled bounded-memory solution for streaming non-stationary data, and (3)~measurement-conditional forecasting---predicting observations rather than states---is a natural extension that existing foundation models overlook.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{astrowm2026}
+Liu, J., Ji, G.-P., Wu, Y., He, C.-C., Khan, S., Khan, F.~S., Anwer, R.~M.
+\newblock AstroWM: Recursive World Modeling for Astronomical Transient Forecasting.
+\newblock \emph{arXiv preprint arXiv:2612.24370}, 2026.
+
+\bibitem{dreamerv3}
+Hafner, D., Pasukonis, J., Ba, J., Lillicrap, T.
+\newblock Mastering Diverse Domains through World Models.
+\newblock \emph{Journal of Machine Learning Research}, 25(1), 2024.
+
+\bibitem{odernn}
+Rubanova, Y., Chen, R.~T.~Q., Duvenaud, D.
+\newblock Latent Ordinary Differential Equations for Irregularly-Sampled Time Series.
+\newblock \emph{Advances in Neural Information Processing Systems}, 32, 2019.
+
+\bibitem{atat}
+Cabrera-Vives, G., et al.
+\newblock ATAT: Astronomical Transformer for Time Series and Tabular Data.
+\newblock \emph{Astronomy \& Astrophysics}, 2024.
+
+\bibitem{probtraj2026}
+Luo, Y., Chen, W., Zhang, T., Liu, X.
+\newblock ProbTraj: Benchmarking and Post-Training for Probabilistic Forecasting.
+\newblock \emph{NeurIPS 2026 Workshop on Foundation Models for Time Series}, 2026.
+
+\bibitem{chronos}
+Ansari, A.~F., et al.
+\newblock Chronos: Learning the Language of Time Series.
+\newblock \emph{arXiv preprint arXiv:2403.07815}, 2024.
+
+\end{thebibliography}
+
+\end{document}
