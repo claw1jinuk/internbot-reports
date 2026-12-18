@@ -1,0 +1,126 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: AuraWorld: An Agent Harness for Self-Evolving Code to World}
+\author{Automated Research Review}
+\date{December 18, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Code-driven world models use executable programs as ``world brains'' to define scene state, physics rules, and agent behavior, then pass these code proxies to a video diffusion renderer for visual synthesis. The critical problem is that \textbf{the video renderer operates outside the agent's feedback loop}: the agent never observes whether the rendered video actually follows the code proxy. Even with correct code, the synthesized video may alter materials, distort object scales, introduce hallucinated geometry, or fail to reproduce specified physical interactions. Prior systems (Code World Model, EdenLive) treat the renderer as a frozen, one-shot module---the agent revises only programs and proxies while the renderer never improves from its own outputs. AuraWorld addresses this by placing the video renderer \emph{inside} the agent's feedback loop, enabling the agent to observe rendered videos, diagnose defects, improve the renderer via targeted fine-tuning, and progressively align visual output with code-specified worlds. This creates a genuinely self-evolving system where renderer capabilities compound across training rounds.
+
+\subsection{Method}
+\textbf{Three-stage architecture.} AuraWorld operates through (1)~proxy construction, (2)~agent-in-the-loop video production, and (3)~recursive renderer learning.
+
+\textbf{Proxy construction.} Three specialized LLM agents collaborate. The \emph{Scene Builder} (GPT-6 Astra) takes a reference image $I_w$ and constructs a Three.js scene program with collision geometry, articulated joints, material attributes, and semantic labels. The \emph{Planner} (GPT-6.1 Sol) produces structured task specifications spanning five categories: exploration, motion, occlusion, interaction, and physical events. The \emph{Proxy Builder} (GPT-6 Astra) implements planned behaviors as executable code, using \textbf{capability reuse}---validated world extensions (e.g., converting static panels into articulated doors) are permanently retained for all subsequent tasks. Task execution simulates the program across $T$ frames to produce a camera trajectory $S_c$ and proxy video $P_c$ with coarse geometry.
+
+\textbf{Agent-in-the-loop video production.} An iterative generate-review-repair loop runs for up to $k=3$ attempts per task:
+\begin{equation}
+\hat{V}_{c,k} = G_{\theta_0, \Delta}(P_c, J_c, I_{c,k}, q_{c,k}),
+\end{equation}
+where $\theta_0$ are frozen backbone weights (MiniMax-H3), $\Delta$ are LoRA adapter weights, $P_c$ is the proxy video, $J_c$ are subject reference images, $I_{c,k}$ are appearance references, and $q_{c,k}$ is the text prompt. A \emph{Reviewer} agent evaluates camera motion fidelity, event order, environment appearance consistency, and participant identity, outputting an acceptance decision plus \textbf{localized defects}---each identifying the failed criterion, affected frames, and spatial region. Upon rejection, a \emph{Repair} module applies three mechanisms: defect-guided image synthesis (GPT-Image-2) for missing/incorrect objects, temporal expansion for excessive per-frame motion, and prompt updates translating reviewer feedback into corrective instructions. Critically, auxiliary prompts and repair images assist only during data curation; both training and inference use \textbf{solely $P_c$ and $J_c$} as conditioning.
+
+\textbf{Recursive renderer learning.} This is the core continual learning mechanism. Training proceeds in rounds $r = 1, \ldots, r_{\max}$. Each round: (1)~the Planner generates task specifications; (2)~the proxy builder creates executable proxies; (3)~the video production harness generates reviewed training pairs $(P_c, J_c, V_c)$; (4)~a LoRA adapter is trained on the accumulated dataset:
+\begin{equation}
+\min_\Delta \; \frac{1}{|D_w^{(r)}|} \sum_{(P, J, V) \in D_w^{(r)}} \ell(\Delta; V \mid P, J),
+\end{equation}
+where $\ell$ is the diffusion denoising loss. Key design decisions prevent catastrophic forgetting and enable progressive improvement:
+\begin{itemize}
+    \item \textbf{Per-world adapters:} Each world gets a dedicated LoRA adapter ($\text{rank}=128$), not a shared one across worlds.
+    \item \textbf{Warm-start initialization:} Round $r$ initializes from $\Delta_w^{(r-1)}$, enabling cumulative refinement.
+    \item \textbf{Stratified replay buffer:} Prior-round data is sampled by task category at a 1:2 replay-to-new ratio, mitigating catastrophic forgetting.
+    \item \textbf{Checkpoint selection:} Best checkpoint chosen on 20 disjoint validation proxies.
+    \item \textbf{Fallback mechanism:} If the adapted renderer fails a task in round $r > 1$, the system falls back to the pretrained H3 ($\Delta = 0$).
+\end{itemize}
+
+\textbf{Failure-targeted next-round planning.} After each round, the updated renderer regenerates videos for all training tasks; a diagnosis identifies low-scoring tasks and their specific defects. Two planning routes produce the next round's curriculum: \emph{failure targeting} proposes 4 variants that retain the failed behavior while varying execution or viewpoint, and \emph{harder tasks} extends behaviors with at least three connected phases and explicit complexity increases. The combination is synergistic: failure targeting compensates for control loss from harder tasks alone.
+
+\subsection{Key Results}
+\textbf{Benchmark.} Three diverse Three.js environments (Sunlit Kitchen, Cloud Cafe, Open Plan Living Area) with 50 manually verified test cases per world (150 total) spanning camera motion, interactions, physical events, and revisits. Four independent evaluators (GPT-5.6 Sol, GPT-6.1 Sol, Claude Opus 5.5, human). Metrics: Control Fidelity (40\%), Appearance Fidelity (20\%), Visual Quality (20\%), Revisit Consistency (20\%).
+
+\textbf{State-of-the-art.} AuraWorld achieves 92.35 overall (GPT-6.1 Sol evaluator), surpassing EdenLive by +5.14 and Code World Model by +6.69. Control Fidelity: 92.32 (+5.18 over EdenLive, +26.02 over Code Video Model). Revisit Consistency: 97.85 (+10.64 over EdenLive) thanks to explicit Three.js world state persistence. On the camera exploration subset (30 cases), AuraWorld achieves 95.35 overall, leading HelixWorld by +5.17 and Code World Model by +2.20, with \textbf{perfect 100.00 Revisit Consistency}.
+
+\textbf{Recursive learning ablation.} On Sunlit Kitchen (50 test cases): pretrained H3 achieves 82.93 overall; Round~1 training jumps to 93.50 (+10.57); Round~2 reaches 94.71 (+1.21 further). Revisit Consistency leaps from 70.59 to 100.00 after just one round. The gains are dramatically larger on harder tasks: +23.40 overall on Round~2 test cases (hard) vs.\ +5.30 on Round~1 test cases (easy), confirming the progressive difficulty curriculum is essential.
+
+\textbf{Task planning ablation.} Combining failure targeting and harder tasks yields 94.62 overall (+1.01 over base planning). Failure targeting alone improves Appearance (+1.50); harder tasks alone hurt Control ($-1.25$) and Quality ($-3.70$); the combination is synergistic.
+
+\textbf{Proxy construction efficiency.} The full harness achieves 98.6\% pass rate with 50--55\% reduction in per-valid-proxy tokens and cost compared to ablated versions. Direct compilation is the most impactful component (removing it nearly doubles time and tokens).
+
+\subsection{Limitations}
+\textbf{Visual quality degradation} limits practical training to two rounds (90.45 $\to$ 87.45 $\to$ 86.15 across rounds). \textbf{Per-world specialization} means each world requires a separate LoRA adapter with no cross-world transfer or zero-shot generalization. The system depends on \textbf{frontier LLMs} (GPT-6 Astra, GPT-6.1 Sol, GPT-Image-2) for all agent roles, incurring substantial cost. \textbf{Only the renderer evolves}---the LLM agents themselves (Planner, Reviewer, etc.) never improve from experience. Only 3 synthetic Three.js worlds are tested; scalability to diverse or real-world environments is unknown. The 80\% video production pass rate suggests ceiling effects in the review-repair loop. Training requires $\sim$56 GPU hours for video generation plus $\sim$9 hours for LoRA training per round on 4$\times$ H800s.
+
+\subsection{Relevance to Continual Learning for LLM Agents}
+AuraWorld makes three contributions to the continual learning landscape. First, it implements a \textbf{genuine self-improvement loop}: agents generate data, train on it, evaluate results, diagnose weaknesses, and generate harder training data---all autonomously. This is a concrete instantiation of the recursive self-improvement paradigm where capabilities compound across rounds. Second, the \textbf{anti-forgetting strategies}---stratified replay buffer (1:2 ratio), warm-start initialization, checkpoint selection on held-out validation---provide a practical recipe for continual fine-tuning of large generative models. The replay buffer prevents the adapted renderer from forgetting mastered skills while learning from new, harder tasks. Third, the \textbf{failure-targeted task planning} implements active curriculum learning where the training distribution adapts to the model's own weaknesses, a strategy applicable to any self-improving agent system. The key limitation for the continual learning community is that only the renderer's LoRA weights evolve---the LLM agents remain frozen, leaving open the question of how to co-evolve both the policy (agents) and the environment model (renderer) simultaneously.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Cross-World Transfer via Shared Skill Adapters}
+\textbf{Gap.} AuraWorld trains a separate LoRA adapter per world with no mechanism for cross-world knowledge transfer. A renderer that learns to faithfully reproduce glass reflections in the Kitchen world cannot transfer that skill to the Cafe world. With per-world training costing $\sim$56 GPU hours for video generation alone, this specialization is a scalability bottleneck. No existing code-driven world model addresses cross-world renderer transfer.
+
+\textbf{Approach.} Decompose the per-world LoRA adapter into \textbf{shared skill adapters} and \textbf{world-specific residuals}. Define a library of visual skill modules (e.g., glass rendering, articulated motion, shadow casting, material consistency) each implemented as a low-rank adapter. When training on a new world, initialize with the skill library from prior worlds, then learn only a small world-specific residual. The skill library is updated after each world via elastic weight consolidation (EWC) or progressive neural networks to prevent overwriting prior skills. Evaluate on a held-out set of unseen worlds measuring zero-shot transfer quality and fine-tuning efficiency (GPU hours to reach 90\% of full-training performance).
+
+\textbf{Feasibility.} LoRA decomposition into shared/specific components is well-studied in NLP (LoRAHub, LoRA Merge). The main challenge is defining meaningful visual ``skills'' that generalize across Three.js environments with different geometry, materials, and lighting. Expected timeline: 3--4 months.
+
+\subsection{Direction 2: Co-Evolving Agents and Renderers via Bi-Level Self-Improvement}
+\textbf{Gap.} In AuraWorld, only the renderer's LoRA weights evolve across rounds; the LLM agents (Planner, Reviewer, Proxy Builder) remain frozen frontier models. This creates an asymmetry: the renderer improves at following proxy specifications, but the agents never learn to produce better proxies, write more accurate reviews, or plan more effective curricula based on accumulated experience. Prior self-improving agent systems (SkillOS, SEED, RSIHub) evolve agent policies but not environment models, while AuraWorld evolves the environment model but not the agents.
+
+\textbf{Approach.} Implement a \textbf{bi-level self-improvement} framework where the outer loop improves agent policies and the inner loop improves the renderer. Concretely: after each renderer training round, evaluate all agent roles on diagnostic benchmarks---proxy construction accuracy (Scene Builder), plan feasibility (Planner), review precision/recall (Reviewer). Use these evaluations to fine-tune agent LoRA adapters via supervised learning on successful trajectories (for builders) and RLHF on review quality scores (for reviewers). The critical challenge is avoiding co-adaptation collapse where agents and renderer reinforce each other's biases. Address this with a held-out ``reality check'' set of ground-truth videos to anchor both loops.
+
+\textbf{Feasibility.} Agent fine-tuning via LoRA on trajectory data is standard. The main difficulty is evaluating agent quality independently of renderer quality---a good proxy paired with a bad renderer looks the same as a bad proxy with a good renderer. The diagnostic benchmarks must isolate each component. Expected timeline: 4--5 months.
+
+\subsection{Direction 3: Continual World Expansion via Incremental Scene Graph Evolution}
+\textbf{Gap.} AuraWorld constructs each world from a single reference image, creating a static scene graph that only grows through capability reuse (e.g., making panels articulable). Real-world applications require \textbf{continual world expansion}: adding new rooms, objects, and physical phenomena over time as the agent encounters new requirements. The current system cannot incrementally extend a world's geometry and physics without reconstructing the entire Three.js scene. No existing code-driven world model supports incremental, non-destructive scene graph expansion with consistency guarantees.
+
+\textbf{Approach.} Define a \textbf{scene graph versioning protocol} where each expansion operation (add room, insert object, modify physics rule) creates a new version that inherits all prior state. Implement three expansion operations: \emph{spatial extension} (connecting new geometry to existing rooms via portals/doors), \emph{object insertion} (placing new objects with physics bindings into existing spaces), and \emph{rule evolution} (modifying physical constants or adding new interaction types). Each expansion triggers a targeted renderer fine-tuning round using only tasks that exercise the new content, while replay from prior versions prevents forgetting. Evaluate on a 10-stage world expansion sequence measuring cumulative revisit consistency (do old regions remain faithful?) and new-content quality.
+
+\textbf{Feasibility.} Scene graph versioning is straightforward in Three.js (hierarchical transforms support incremental additions). The renderer fine-tuning challenge is managing an ever-growing replay buffer as the world expands. Strategies from continual learning (coreset selection, generative replay) can keep the buffer bounded. Expected timeline: 3--4 months.
+
+\section{Conclusion}
+AuraWorld identifies and addresses a fundamental limitation of code-driven world models: the open-loop renderer that never receives agent feedback. By placing the video diffusion renderer inside a multi-agent feedback loop with iterative review-repair and recursive training, the system achieves state-of-the-art performance across all metrics (92.35 overall, +5.14 over EdenLive) with perfect revisit consistency enabled by explicit Three.js world state. The recursive renderer learning framework---combining warm-started per-world LoRA adapters, stratified replay for anti-forgetting, failure-targeted curriculum planning, and progressive difficulty---provides a practical recipe for continual self-improvement of generative models. For the continual learning community, AuraWorld's most transferable insights are that (1)~failure-targeted active curriculum learning is synergistic with progressive difficulty, (2)~stratified replay at a 1:2 ratio effectively prevents catastrophic forgetting in LoRA fine-tuning, and (3)~the quality degradation ceiling ($\sim$2 rounds) highlights a fundamental tension between adaptation depth and generation fidelity that limits recursive self-improvement in diffusion models.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{auraworld2026}
+Zhao, Y., Tian, Z., Wang, L., Zheng, M., Li, M., Chen, W., Wan, Z., Chen, Q., Liu, H.
+\newblock AuraWorld: An Agent Harness for Self-Evolving Code to World.
+\newblock \emph{arXiv preprint arXiv:2612.26709}, 2026.
+
+\bibitem{codeworldmodel}
+Wang, Z., et al.
+\newblock Code World Model: AI-Generated Programs as Simulations of the World.
+\newblock \emph{arXiv preprint}, 2026.
+
+\bibitem{dreamerv3}
+Hafner, D., Pasukonis, J., Ba, J., Lillicrap, T.
+\newblock Mastering Diverse Domains through World Models.
+\newblock \emph{Journal of Machine Learning Research}, 25(1), 2024.
+
+\bibitem{skillos2026}
+Chen, R., et al.
+\newblock SkillOS: Learning Skill Curation for Self-Evolving Agents.
+\newblock \emph{arXiv preprint arXiv:2605.06614}, 2026.
+
+\bibitem{rsihub2026}
+Li, X., et al.
+\newblock RSIHub: A Composable Framework for Agent-Evolution Methods.
+\newblock \emph{arXiv preprint arXiv:2610.32253}, 2026.
+
+\bibitem{lorahub}
+Huang, C., et al.
+\newblock LoRAHub: Efficient Cross-Task Generalization via Dynamic LoRA Composition.
+\newblock \emph{arXiv preprint arXiv:2307.13269}, 2023.
+
+\end{thebibliography}
+
+\end{document}
