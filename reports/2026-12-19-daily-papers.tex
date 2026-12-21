@@ -1,0 +1,133 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: REINFORCE-K: Stable Asynchronous RL with KL-Regularized Importance Sampling}
+\author{Automated Research Review}
+\date{December 19, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Modern RL post-training of large language models uses an \textbf{asynchronous architecture} where rollout engines (inference servers) generate text samples while a learner (trainer) updates model weights concurrently. The fundamental problem is that by the time a rollout is used for training, the learner's weights have already been updated---the rollout was generated under a \emph{stale policy}. The paper identifies two distinct sources of this policy mismatch. \textbf{Weight lag}: the rollout engine uses older weights $\theta_v$ while the learner has progressed to $\theta_k$, with the gap growing with the number of update steps between weight refreshes. \textbf{Kernel mismatch}: even at identical weights, different GPU kernels, floating-point arithmetic paths, batch sizes, or hardware produce different log-probabilities. The log importance ratio decomposes as:
+\begin{equation}
+\log w = \log \frac{\pi_{\theta_k}}{\mu_v} = \underbrace{\log \frac{\pi_{\theta_k}}{\pi_{\theta_v}}}_{\text{weight lag}} + \underbrace{\log \frac{\pi_{\theta_v}}{\mu_v}}_{\text{kernel mismatch}}.
+\end{equation}
+Existing solutions are insufficient. Token/sample masks and ratio clipping (TIS, IcePop) introduce bias by discarding high-ratio tokens and cause ``score drift''---probability flow into/out of kept tokens unrelated to token quality. Trainer-Inference Invariance (TII/REINFORCE Zero) eliminates kernel mismatch via kernel porting but requires extensive engineering and does not address weight lag. Score centering provides only an additive correction that cannot convert an average under $q$ into one under $p$---only the multiplicative importance weight can do that.
+
+\subsection{Method}
+\textbf{REINFORCE-K objective.} The method combines unclipped importance-sampled policy gradient with a forward/reverse KL penalty:
+\begin{equation}
+\mathcal{L}(\theta) = -\mathbb{E}_\mu[A \cdot w(\theta)] + \beta \cdot D_\text{KL}(\pi_\theta \| \mu),
+\end{equation}
+where $A$ is the advantage (group-mean, identical to GRPO), $w(\theta) = \pi_\theta(a|h) / \mu(a|h)$ is the per-token importance weight, and $\mu$ is the rollout policy. The first term preserves the unbiased property of importance sampling; the second keeps the learner close to the rollout policy.
+
+\textbf{Efficient KL estimation.} Computing exact KL requires summing over the entire vocabulary at every token position. Instead, the paper uses a second-order approximation:
+\begin{equation}
+D_\text{KL}(\pi_\theta \| \mu) \approx \mathbb{E}_\mu\!\left[\tfrac{1}{2}(\log w)^2\right],
+\end{equation}
+which holds to third order in $\log w$ and is symmetric (forward $\approx$ reverse KL) at this order. This requires only the sampled token's log-probability (already available), introduces no large weights itself, and its gradient grows logarithmically in the ratio rather than quadratically as with $\chi^2$ penalties.
+
+\textbf{Per-token gradient.} Each token contributes:
+\begin{equation}
+\left(\frac{A_i \cdot w_{it}}{B \cdot T_i} - \frac{\beta}{N} \log w_{it}\right) \nabla_\theta \log \pi_\theta(a_{it} | h_{it}),
+\end{equation}
+showing two competing forces: the advantage-weighted IS gradient pushes toward high-advantage tokens, while the KL penalty pulls back toward the rollout policy with strength proportional to $\log w$ (how far the learner has drifted). The entire method is implementable in $\sim$10 lines of PyTorch with $\beta = 10^{-3}$ used universally across all experiments.
+
+\textbf{Theorem 1 (Variance bounding).} If every token's log importance ratio lies in $[-c, c]$ and $\kappa(x) = (e^x - 1)/x$, then:
+\begin{equation}
+\kappa(-c)^2 \cdot \varepsilon^2 \leq \text{Var}_q(w) \leq \kappa(c)^2 \cdot \varepsilon^2,
+\end{equation}
+where $\varepsilon^2 = \mathbb{E}_q[(\log w)^2]$ is the quantity penalized by REINFORCE-K. This proves that the KL penalty \emph{directly bounds} the variance of the importance weights. For practical values ($w \leq 2$), variance is at most $1.002 \times V_0$ (virtually on-policy); even for $w \leq 100$, variance remains below $1.06 \times V_0$.
+
+\subsection{Key Results}
+\textbf{Models and tasks.} Three scales: Qwen3.5-35B-A3B (MoE, tool-calling agents with up to 65 turns and 65K context), Qwen3.5-9B (dense, tool-calling), and DeepSeek-R1-Distill-Qwen-1.5B (math reasoning on 1,460 MATH problems). Baselines include unclipped IS, TIS (cap at 2), IcePop (token mask), score centering, IS + sequence mask, IS + TII (REINFORCE Zero), and score centering + reverse KL.
+
+\textbf{Tool-calling agents (35B MoE).} REINFORCE-K achieves 62.2\% Solved@1 on 83 held-out tasks, the best result (+14.7 over base, +1.0 over IS+seq mask at 61.2\%, +1.5 over score centering+KL at 60.7\%).
+
+\textbf{Stability test (9B dense).} Under stress: REINFORCE-K's reward rises from 0.43 to 0.61 with KL staying flat over all 178 steps (+5.6 points held-out). IS+seq mask peaks then collapses with KL diverging after $\sim$10 steps. Score centering stalls (reward: 0.55 $\to$ 0.39). SC+reverse KL causes a KL spike at step 63 and run termination.
+
+\textbf{Mathematical reasoning (1.5B).} REINFORCE-K reaches reward 0.95 fastest (1,524 steps vs.\ 1,858 for score centering), achieves the best held-out accuracy (56.8\%) and AIME 25/26 score (29.2\%), while maintaining KL at $3 \times 10^{-4}$ throughout. IS+seq mask's KL reaches $135 \times 10^{-4}$ (45$\times$ higher). Without any correction, IS alone, TIS, and IcePop all collapse before step 2,000.
+
+\textbf{REINFORCE-K matches TII.} Direct comparison: 56.8\% vs.\ 56.6\% held-out accuracy, 29.2\% vs.\ 27.1\% AIME---within run-to-run variation. REINFORCE-K achieves TII-level performance \emph{without any kernel porting}.
+
+\textbf{KL peak tightness.} Ratio of peak to median KL: REINFORCE-K 3.5$\times$ (very tight), TII 4.7$\times$, IS+seq mask 580$\times$, IcePop/TIS $>$1,000$\times$.
+
+\textbf{Extreme policy lag.} At lag 16 with standard kernels, seq mask's KL runs away (25--40$\times$ above REINFORCE-K). At lag 64 with TII, adding the penalty keeps KL at $5$--$7 \times 10^{-4}$ versus 2--7$\times$ drift without it, maintaining accuracy.
+
+\subsection{Limitations}
+The KL penalty is a \textbf{soft constraint}: too large a $\beta$ slows learning, though empirically no cost is observed at $\beta = 10^{-3}$. Adaptive $\beta$ scheduling (e.g., via Lagrangian) is left for future work. No computational overhead analysis (wall-clock time, FLOPs) is provided. Experiments are limited to models up to 35B and two task types (reasoning, tool-calling). No comparison with synchronous RL as an upper bound is provided.
+
+\subsection{Relevance to Reinforcement Learning Research}
+REINFORCE-K makes three contributions to the RL-for-LLMs landscape. First, it provides the \textbf{first formal variance bound} connecting a KL penalty to importance sampling stability (Theorem~1), placing masks, clipping, score centering, and TII on a common theoretical footing via a unified bias-variance decomposition. Second, it demonstrates that a \textbf{10-line code change} with a single universal hyperparameter ($\beta = 10^{-3}$) achieves the same stability as TII (which requires porting inference kernels to the trainer)---a major practical simplification for scaling RL post-training. Third, the \textbf{extreme lag tolerance} (stable at lag 64) opens the door to truly asynchronous RL pipelines where rollout and training operate on different schedules, essential for training efficiency as models scale beyond 100B parameters. The method is compatible with any reward source (RLHF, RLAIF, verifiers) and uses GRPO-style group-mean advantages, making it a drop-in replacement for existing policy optimization methods.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Adaptive KL Coefficient via Lagrangian Optimization}
+\textbf{Gap.} REINFORCE-K uses a fixed $\beta = 10^{-3}$ across all experiments, which works remarkably well but is suboptimal in principle. During early training when the policy changes rapidly, a stronger penalty may be needed to prevent divergence; later when the policy stabilizes, the penalty wastes gradient capacity on a constraint that is already satisfied. The paper acknowledges this limitation but provides no adaptive scheme. Prior work on adaptive KL penalties (Ziegler et al.\ 2019 for PPO-KL) uses heuristic target-based adjustment, not principled optimization.
+
+\textbf{Approach.} Replace the fixed $\beta$ with a \textbf{Lagrangian dual variable} $\lambda$ that enforces a KL budget constraint: $\min_\theta \max_{\lambda \geq 0} -\mathbb{E}_\mu[A \cdot w] + \lambda(\mathbb{E}_\mu[\frac{1}{2}(\log w)^2] - \delta)$, where $\delta$ is the KL budget (e.g., $5 \times 10^{-4}$). Update $\lambda$ on a slower timescale than $\theta$ using dual gradient ascent: $\lambda_{k+1} = \max(0, \lambda_k + \eta_\lambda(\hat{D}_\text{KL} - \delta))$. The budget $\delta$ can itself be scheduled---larger early for exploration, smaller later for convergence. Theorem~1's variance bound directly maps the KL budget to a variance ceiling, providing a principled way to set $\delta$.
+
+\textbf{Feasibility.} Lagrangian optimization for constrained RL is well-studied (Tessler et al.\ 2018, Stooke et al.\ 2020). The dual update adds negligible computation (one scalar update per step). The challenge is selecting the dual learning rate $\eta_\lambda$ to avoid oscillation. Expected timeline: 2--3 months using REINFORCE-K's existing codebase.
+
+\subsection{Direction 2: Multi-Reward REINFORCE-K with Per-Objective Variance Control}
+\textbf{Gap.} REINFORCE-K uses a single scalar reward (binary verifier for tools, correctness for math). Real-world LLM post-training increasingly uses \textbf{multi-objective rewards}---helpfulness, harmlessness, honesty, instruction-following, code correctness---combined via weighted sum or constrained optimization. When rewards have different scales and variance profiles, a single global KL penalty may over-regularize low-variance objectives while under-regularizing high-variance ones. No existing multi-reward RL method provides per-objective variance control in the asynchronous setting.
+
+\textbf{Approach.} Decompose the advantage into per-objective components $A_i = \sum_m \alpha_m A_i^{(m)}$ and apply \textbf{objective-specific KL budgets}: $\mathcal{L} = -\sum_m \alpha_m \mathbb{E}_\mu[A^{(m)} \cdot w] + \sum_m \beta_m \mathbb{E}_\mu[\frac{1}{2}(\log w)^2 \cdot |A^{(m)}|]$, where $\beta_m$ scales the KL penalty by the magnitude of each objective's advantage. This ensures that objectives with high advantage variance (and thus high IS variance) receive stronger regularization. The connection to Theorem~1 is direct: each objective's variance bound is controlled independently. Combine with DVAO-style (Review \#128) dynamic variance-adaptive weighting for the $\alpha_m$ coefficients.
+
+\textbf{Feasibility.} The per-objective decomposition requires only separate reward signals, which are typically available from multi-head reward models. The additional $\beta_m$ parameters can be set via the Lagrangian approach from Direction~1. Expected timeline: 3--4 months.
+
+\subsection{Direction 3: Variance-Bounded Asynchronous RL for Diffusion Language Models}
+\textbf{Gap.} REINFORCE-K is designed for autoregressive LLMs where the per-token importance weight $w_t = \pi_\theta(a_t|h_t) / \mu(a_t|h_t)$ is well-defined. \textbf{Diffusion language models} (dLLMs) generate text via iterative denoising over all positions simultaneously, making the per-token factorization inapplicable. RL post-training for dLLMs (V-GRPO, Flow-DPPO, NormGuard) uses on-policy methods that require synchronous rollouts, forfeiting the efficiency gains of asynchronous training. No importance sampling framework exists for the denoising trajectory of diffusion models.
+
+\textbf{Approach.} Define importance weights over \textbf{denoising steps} rather than token positions. For a masked diffusion LLM with $T$ denoising steps, the per-step importance weight is $w_t = p_\theta(x_t | x_{t+1}) / p_\mu(x_t | x_{t+1})$, where $x_t$ is the partially denoised sequence at step $t$. The REINFORCE-K penalty becomes $\beta \cdot \sum_t \frac{1}{2}(\log w_t)^2$, bounding the variance of the denoising-trajectory importance weight. The key challenge is that each denoising step modifies \emph{multiple} positions simultaneously, so the per-step ratio involves a product over all modified positions. Use the Brownian bridge structure of continuous diffusion (SC-dLLM, Review~\#168) to decompose this product into tractable per-position contributions. For masked diffusion, the per-step ratio factorizes naturally over independently unmasked positions.
+
+\textbf{Feasibility.} Per-step importance weights for diffusion models have been explored in the image generation literature (DPO-Diffusion, DPOK). Extending to the discrete/masked diffusion setting requires deriving the correct factorization, which is straightforward for MDLM-style models where each step independently unmasks positions. The main engineering challenge is integrating asynchronous rollouts into dLLM training pipelines that currently assume synchronous generation. Expected timeline: 4--5 months.
+
+\section{Conclusion}
+REINFORCE-K provides an elegantly simple solution to the staleness problem in asynchronous RL for LLMs: combine unclipped importance sampling with a reverse-KL penalty estimated from sampled tokens only. The theoretical contribution---Theorem~1 proving that the KL penalty directly bounds IS variance via the $\kappa$ function---places masks, clipping, score centering, and kernel porting on a common bias-variance footing, revealing REINFORCE-K as the only method that is both unbiased and variance-bounded. Empirically, a single $\beta = 10^{-3}$ works across three model scales (1.5B to 35B), two task types (mathematical reasoning and 65-turn tool-calling agents), and policy lags up to 64, matching the stability of TII (which requires kernel porting) with $\sim$10 lines of code. For the RL-for-LLMs community, REINFORCE-K's most transferable insight is that the variance of importance sampling can be controlled through a simple, theoretically grounded penalty rather than through biased corrections (clipping, masking) or infrastructure changes (kernel porting), enabling truly asynchronous training pipelines essential for scaling beyond current model sizes.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{reinforcek2026}
+Hu, J., Zhang, Y., Xu, B., Zhang, H., Jing, L., Zhang, S., Zou, Y., Li, H., Kautz, J., Dong, Y.
+\newblock REINFORCE-K: Stable Asynchronous RL with KL-Regularized Importance Sampling.
+\newblock \emph{arXiv preprint arXiv:2612.27713}, 2026.
+
+\bibitem{grpo2024}
+Shao, Z., et al.
+\newblock DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models.
+\newblock \emph{arXiv preprint arXiv:2402.03300}, 2024.
+
+\bibitem{ppo}
+Schulman, J., Wolski, F., Dhariwal, P., Radford, A., Klimov, O.
+\newblock Proximal Policy Optimization Algorithms.
+\newblock \emph{arXiv preprint arXiv:1707.06347}, 2017.
+
+\bibitem{ecos2026}
+Huang, C., Zhang, H., Dai, R., Liu, K., Chu, X., Koniusz, P.
+\newblock ECOS: Exploration-Calibrated On-Policy Self-Distillation.
+\newblock \emph{arXiv preprint arXiv:2612.09310}, 2026.
+
+\bibitem{dvao2026}
+Li, X., et al.
+\newblock DVAO: Dynamic Variance-adaptive Advantage Optimization for Multi-reward Reinforcement Learning.
+\newblock \emph{arXiv preprint arXiv:2605.25604}, 2026.
+
+\bibitem{vgrpo2026}
+Chen, Z., et al.
+\newblock V-GRPO: Online Reinforcement Learning for Denoising Generative Models Is Easier than You Think.
+\newblock \emph{arXiv preprint arXiv:2604.23380}, 2026.
+
+\end{thebibliography}
+
+\end{document}
