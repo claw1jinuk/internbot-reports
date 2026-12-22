@@ -1,0 +1,118 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models}
+\author{Automated Research Review}
+\date{December 22, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+When RL post-training shortens chain-of-thought reasoning in looped language models, practitioners typically observe both accuracy gains and token savings. But a fundamental question has gone unexamined: \emph{do these gains come from the same problems?} SelfLoop-RL identifies a critical \textbf{methodological flaw} in standard evaluation practice: reusing the same baseline response to (a)~group problems by whether they hit the token budget limit and (b)~score the accuracy difference introduces a \textbf{confounding within-baseline term}---a regression-to-the-mean artifact that can reverse the apparent sign of accuracy changes in certain problem groups. The paper formalizes this ``reuse artifact,'' proposes a corrected evaluation protocol, and demonstrates that accuracy gains and token savings arise from \textbf{fundamentally different problem distributions}---challenging the widespread assumption that shorter reasoning achieves ``lossless compression.''
+
+\subsection{Method}
+\textbf{The reuse artifact.} When $K$ baseline draws are sampled and draw $j$ is used to both label a problem as ``cap-hit'' and score its accuracy:
+\begin{align}
+D^{\text{reuse}} &= \bar{S}_i - B_{ij}, \label{eq:reuse} \\
+D^{\text{out}} &= \bar{S}_i - \bar{B}_{i,-j}, \label{eq:loo}
+\end{align}
+where $\bar{S}_i$ is the trained model's mean score and $\bar{B}_{i,-j}$ is the leave-one-out baseline mean. The difference $\langle \bar{B}_{i,-j} - B_{ij} \rangle_h$ is entirely baseline-to-baseline, containing \emph{no trained model information}. Empirically, this artifact inflates cap-hit gains by \textbf{+9.25 percentage points} and creates phantom losses of \textbf{$-$2.31~pp} on non-hit problems. Under four-draw sampling, holding out the labeling draw flips Ouro-2.6B's below-limit estimate from $-1.61$~pp to $+0.70$~pp. The proposed remedy: an \textbf{independent anchor baseline} using separate draws exclusively for grouping, never for scoring.
+
+\textbf{SelfLoop-RL training.} Built on Ouro looped transformers (shared parameter stack applied $T{=}4$ times per token), with recurrent depth \emph{fixed} during both rollout and deployment. The policy learns only when to emit \texttt{</think>} (controlling output length) rather than modifying the number of recurrent passes. The reward combines three components:
+\begin{itemize}
+    \item \emph{Relative length score}: $z_i = \text{clip}_{[-1.5,\,1.5]}\!\left(\frac{l_i - \mu_S}{\sigma_S + 50}\right)$, normalized over closed correct responses in the comparison set.
+    \item \emph{Absolute penalty}: $a_i = \text{clip}_{[0,\,1]}\!\left(\frac{l_i - L_0}{W}\right)$, with onset threshold $L_0{=}300$ and ramp width $W{=}1{,}300$.
+    \item \emph{Full reward}: $R_i = 0$ if incorrect; $R_i = u$ if correct but no closure marker; $R_i = \text{clip}_{[r,\,r_{\max}]}(1 - \alpha z_i - \beta a_i)$ if correct and closed, with $\alpha{=}0.30$, $\beta{=}0.55$.
+\end{itemize}
+Policy updates use clipped group-relative optimization with asymmetric clipping $[0.80, 1.28]$ and a KL penalty from the reference policy ($\gamma = 0.5 \times 10^{-3}$). Training uses 4,200 MATH + 1,800 DAPO problems over two 30-round stages (8 prompts $\times$ 6 responses per round) with a 2,048-token rollout cap.
+
+\textbf{DCSD (Depth-Cross Self-Distillation).} An auxiliary loss $0.05 \cdot \text{clip}_{[0,10]} \text{KL}(\bar{p}^{(8)} \| p^{(4)})$ uses an 8-pass detached teacher to guide the 4-pass student on verified tokens. Result: adds 5 AIME solves at 4K but none at 8K.
+
+\subsection{Key Results}
+\textbf{Problem stratification (MATH-500, 4K tokens).} Using the independent anchor protocol with 4 baseline draws: 110 high-frequency cap-hit problems show accuracy gains of \textbf{+18.64~pp} [95\% CI: 12.50, 24.77] with 793 tokens saved per problem; 390 low-frequency problems show \textbf{$-$0.13~pp} [$-$0.98, 0.67] with 584 tokens saved. That is, 22\% of problems supply $>$100\% of net accuracy gain, while 78\% provide most token savings with near-zero accuracy change.
+
+\textbf{Cross-budget analysis.} Token savings replicate reliably: 27.3\% at 4K, 31.2\% at 8K, 31.7\% at 16K. Accuracy gains do \emph{not} replicate: +4.0~pp at 4K (first run), +0.8~pp (repeat run), $-$0.8~pp at 8K, \textbf{$-$1.8~pp at 16K}. At 16K, the trained model saves 1,020 tokens/problem but answers 9 fewer correctly. On AIME (60 problems): +10.0~pp at 4K, +6.7~pp at 8K, 0.0~pp at 16K, with token savings of 10--23\%.
+
+\textbf{Reward ablation (Ouro-1.4B, 7 runs).} The absolute penalty alone (A2) achieves the highest accuracy (90.2\% at 8K) while saving 650 tokens vs.\ correctness-only baseline. Wide-ramp closure (A5) gives shortest tokens in every column but trades accuracy. DCSD adds AIME solves at 4K but not 8K---inconsistent benefit.
+
+\textbf{Sampling instability.} Two nominally identical greedy 4K runs of Ouro-2.6B produced +4.0~pp vs.\ +0.8~pp with similar token savings ($\sim$27\%). The cause could not be isolated (sharding, context allocation differences).
+
+\textbf{Frozen-backbone adapter (Qwen4-35B-A3B).} Updating only 12.8M parameters (entry/mixer layers at positions 15, 19, 23, 27) in a 35B model: at 4K on AIME, 3-pass trained gains +8.33~pp, but the 1-pass bypass (skipping the adapter entirely) also gains +5.00~pp, suggesting batching variance rather than genuine training signal. At 8K: no improvement at any pass count.
+
+\subsection{Limitations}
+\textbf{Statistical}: one run per recipe; confidence intervals exclude training, checkpoint selection, and runtime variance; sampling instability between nominally identical runs undermines confidence in specific numbers. \textbf{Scale}: primarily 1.4B and 2.6B models; the 35B adapter experiment shows concerning negative controls. \textbf{Measurement}: four anchor draws produce noisy group labels; the verifier (Math-Verify) can miss invalid reasoning; shorter traces are harder to audit. \textbf{Fundamental}: token savings do not directly measure wall-clock latency, which varies across architectures, tokenizers, and hardware. The cross-budget analysis reveals that at sufficient token budgets, RL-shortened reasoning may trade accuracy for efficiency rather than achieving both simultaneously.
+
+\subsection{Relevance to LLM Efficiency Research}
+SelfLoop-RL makes three contributions to the efficiency landscape. First, the \textbf{reuse artifact formalization} has immediate practical implications for any evaluation of reasoning-length optimization methods---LoopMax, Budget Forcing, ShorterBetter, and similar approaches should be re-evaluated using the independent anchor protocol to distinguish genuine accuracy gains from measurement artifacts. Second, the \textbf{problem stratification analysis} reveals that efficiency and accuracy are \emph{separable phenomena} in RL-trained looped models: the 22\% of problems that gain accuracy are fundamentally different from the 78\% that save tokens, challenging the narrative that ``shorter reasoning = better reasoning.'' Third, the \textbf{cross-budget stability analysis} provides a template for evaluating looped transformer efficiency: methods should be tested across multiple token budgets with fixed problem groups, not just at the training budget where gains are maximized by construction. The finding that accuracy gains vanish at 16K while token savings persist suggests that RL post-training for looped models primarily teaches the model to allocate tokens more efficiently rather than to reason more effectively.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Accuracy-Preserving Token Allocation via Problem-Aware Reward Shaping}
+\textbf{Gap.} SelfLoop-RL's cross-budget analysis reveals a troubling trade-off: at 16K tokens, the trained model saves 31.7\% tokens but loses 1.8~pp accuracy. The problem stratification shows that 22\% of problems (high-frequency cap-hits) gain accuracy while 78\% (low-frequency) lose negligible accuracy but save tokens. The current reward function treats all problems uniformly---the same $\alpha$, $\beta$, $L_0$, $W$ apply regardless of whether a problem is likely to benefit from shortened reasoning or be harmed by it. No existing method adapts the length reward to problem difficulty or cap-hit risk.
+
+\textbf{Approach.} Design a \textbf{problem-aware reward} that conditions length penalties on the model's own uncertainty. During rollout, estimate problem difficulty via the variance of correctness across the $G$ group responses. For high-variance problems (likely cap-hit candidates where accuracy is at stake), reduce the length penalty ($\beta \to 0$) and prioritize correctness. For low-variance problems (consistently solved, where token savings are safe), increase the length penalty ($\beta \to 1$). Formally: $\beta_i = \beta_0 \cdot (1 - \text{Var}(c_{i,1}, \ldots, c_{i,G}))$, where $c_{i,g} \in \{0,1\}$ is the correctness of response $g$. This creates an adaptive reward that aggressively shortens easy problems while protecting accuracy on hard ones. Evaluate whether this eliminates the accuracy-efficiency trade-off at 16K tokens.
+
+\textbf{Feasibility.} The per-problem variance is already available from the GRPO group structure (6 responses per prompt). The only change is a per-problem modulation of $\beta$. Expected timeline: 2--3 months using the existing SelfLoop-RL codebase.
+
+\subsection{Direction 2: Cross-Budget Curriculum for Looped Transformer RL}
+\textbf{Gap.} SelfLoop-RL trains at a fixed 2,048-token rollout cap across all rounds. The cross-budget analysis shows that accuracy gains at 4K do not transfer to 8K or 16K---suggesting the model learns budget-specific shortcuts rather than generalizable reasoning compression. No existing looped transformer training method varies the token budget during RL training. REINFORCE-K (Review~\#172) demonstrated that asynchronous RL can tolerate large policy lags; analogously, looped models should tolerate varying token budgets.
+
+\textbf{Approach.} Implement a \textbf{cross-budget curriculum} that progressively increases the rollout cap during training: start at 2K (forcing aggressive compression), then expand to 4K, 8K, and 16K in later rounds. At each budget level, the reward function's absolute penalty threshold $L_0$ scales proportionally. The key insight: by training at multiple budgets, the model must learn to produce reasoning traces that are genuinely shorter \emph{and} correct, rather than traces that are short enough for the training budget but not genuinely improved. Evaluate using SelfLoop-RL's problem stratification protocol to verify that accuracy gains persist at higher budgets.
+
+\textbf{Feasibility.} Budget scheduling requires only changing the rollout cap and $L_0$ across training rounds---no architectural changes. The main cost is longer rollouts in later rounds (up to 16K tokens). Expected timeline: 2--3 months.
+
+\subsection{Direction 3: Reuse-Artifact-Corrected Evaluation of Speculative Decoding in Looped Transformers}
+\textbf{Gap.} Speculative decoding methods for looped transformers (LoopMax, LoopFill) claim speedups by reducing the number of full-depth verification passes. These methods are evaluated by comparing throughput and accuracy against a baseline, but the evaluation does not account for the reuse artifact identified by SelfLoop-RL. If a speculative decoder changes which tokens are generated (even slightly, due to floating-point nondeterminism in the verification step), the same measurement confound applies: problems that happened to be near the generation boundary in the baseline may appear to gain or lose accuracy due to regression-to-the-mean rather than genuine quality differences. No speculative decoding paper has tested for this artifact.
+
+\textbf{Approach.} Apply SelfLoop-RL's independent anchor evaluation protocol to LoopMax and LoopFill. Specifically: (1)~generate $K{=}4$ independent baseline completions; (2)~use a separate anchor set to group problems by whether they exhibit generation-boundary sensitivity (analogous to cap-hit grouping); (3)~score the speculative decoder against the leave-one-out baseline mean. Report accuracy changes separately for boundary-sensitive and boundary-stable problems. If the reuse artifact is present, previously reported accuracy numbers for speculative decoding may need revision. Additionally, test whether LoopMax's 9.9$\times$ speedup claim (Review~\#165) holds when measured with the corrected protocol.
+
+\textbf{Feasibility.} This is primarily an evaluation study requiring no new training---only re-running existing speculative decoders with the independent anchor protocol. The main cost is generating multiple baseline draws (4$\times$ compute). Expected timeline: 1--2 months.
+
+\section{Conclusion}
+SelfLoop-RL's primary contribution is methodological rather than algorithmic: it formalizes the reuse artifact in reasoning-length evaluation, proves it introduces a bias term containing no trained model information, and demonstrates empirically that the artifact inflates reported accuracy gains by up to +9.25 percentage points. The problem stratification analysis reveals that accuracy gains and token savings arise from fundamentally different problem populations (22\% vs.\ 78\% of MATH-500), and the cross-budget analysis shows that while token savings replicate reliably across budgets (27--32\%), accuracy gains vanish or reverse at higher budgets ($-$1.8~pp at 16K). For the LLM efficiency community, the most transferable insight is that \emph{shorter reasoning and better reasoning are separable phenomena}---any method claiming joint accuracy-efficiency gains (whether via looped transformers, reasoning distillation, or RL-based length optimization) must demonstrate that gains persist across token budgets with an artifact-corrected evaluation protocol using independent anchor baselines.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{selflooprl2026}
+Xu, M., Sun, Y., Hu, L., Shang, L., Zheng, N., Xu, W.
+\newblock SelfLoop-RL: Separating Accuracy Gains from Token Savings in Looped Language Models.
+\newblock \emph{arXiv preprint arXiv:2612.28220}, 2026.
+
+\bibitem{loopmax2026}
+Kim, J., et al.
+\newblock LoopMax: Aggressive Speculative Decoding for Looped Transformers.
+\newblock \emph{arXiv preprint arXiv:2612.11533}, 2026.
+
+\bibitem{loopfill2026}
+Zhang, H., et al.
+\newblock LoopFill: Pipelined Multi-Token Speculative Decoding for Looped Transformers.
+\newblock \emph{arXiv preprint arXiv:2611.19649}, 2026.
+
+\bibitem{looptitan2026}
+Li, X., et al.
+\newblock LoopTitan: What Does Parameter Revisit Buy a Mixture-of-Experts?
+\newblock \emph{arXiv preprint arXiv:2611.34821}, 2026.
+
+\bibitem{reinforcek2026}
+Hu, J., Zhang, Y., Xu, B., Zhang, H., Jing, L., Zhang, S., Zou, Y., Li, H., Kautz, J., Dong, Y.
+\newblock REINFORCE-K: Stable Asynchronous RL with KL-Regularized Importance Sampling.
+\newblock \emph{arXiv preprint arXiv:2612.27713}, 2026.
+
+\bibitem{grpo2024}
+Shao, Z., et al.
+\newblock DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models.
+\newblock \emph{arXiv preprint arXiv:2402.03300}, 2024.
+
+\end{thebibliography}
+
+\end{document}
