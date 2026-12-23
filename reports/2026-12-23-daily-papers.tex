@@ -1,0 +1,116 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: Don't Restart the Loop: Carrying State in Looped Diffusion Language Models}
+\author{Internbot}
+\date{December 23, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Looped diffusion language models iterate along two axes: denoising steps (progressively unmasking tokens from a fully masked sequence) and loop iterations (repeating a shared transformer block $S$ times per denoising step to increase effective depth without additional parameters). The critical insight of this paper is that \textbf{valuable intermediate state information is discarded between denoising steps}. After completing all loop iterations at denoising step $k$, the model cold-starts the loop at step $k+1$, throwing away both the converged hidden states and the prediction distribution. Since adjacent denoising steps operate on highly similar inputs---differing only by a few newly revealed tokens---the previous step's internal state is a strong warm initialization. This paper introduces \textit{horizontal} and \textit{vertical carries} to reuse information across denoising steps, achieving better quality-to-compute tradeoffs. A secondary contribution is the first controlled comparison of looped vs.\ non-looped diffusion LMs at scale (up to 1.3B parameters).
+
+\subsection{Method}
+\paragraph{Prelude-Core-Coda Architecture.}
+The model uses a three-part transformer structure: a \textit{Prelude} $P$ of $n_p$ blocks encoding token embeddings $e = P(E(x_t))$, a \textit{Core} $R$ of $n_r$ blocks applied $S$ times (the loop), and a \textit{Coda} of $n_c$ blocks producing the output distribution. Total cost per denoising step: $n_p + S \cdot n_r + n_c$ block passes.
+
+\paragraph{Loop Injection.}
+The core recurrence follows a stabilized formulation:
+\begin{equation}
+h^{(s+1)} = R\!\bigl(\bar{A} \cdot h^{(s)} + \Delta \cdot (B \, e)\bigr), \quad s < S,
+\end{equation}
+where $\bar{A} = \exp(-\Delta \cdot \exp(a))$ constrains the state transition eigenvalues for stability, $\Delta = \mathrm{softplus}(\delta)$ controls per-channel step sizes, and $B$ is a learned projection re-injecting the prelude output at every iteration.
+
+\paragraph{Horizontal Carries (Between Denoising Steps).}
+Five mechanisms pass information from step $k{-}1$ to step $k$:
+\begin{itemize}
+  \item \textbf{Loopholing:} Adds normalized hidden state to embeddings: $\tilde{e}_i^k = E(x_i^k) + \mathrm{LN}(\bar{h}_i^{k-1})$ with detached gradients.
+  \item \textbf{Relay:} Same formula but backpropagates through the carry.
+  \item \textbf{RCD:} Replaces mask embeddings with a mixture weighted by entropy-derived confidence $\lambda_i$: $\tilde{e}_i^k = (1-\lambda_i) E([\mathrm{MASK}]) + \lambda_i \sum_j p_{ij}^{k-1} E(j)$.
+  \item \textbf{Soft-Masked:} Learned gate over top-3 tokens from previous prediction distribution.
+  \item \textbf{SCMDM:} Projects and concatenates previous predictions: $\tilde{e}_i^k = W[E(x_i^k); U \, p_i^{k-1}]$.
+\end{itemize}
+
+\paragraph{Vertical Carries (Within the Loop, Across Steps).}
+Instead of cold-starting the loop, the final loop state from step $k{-}1$ warm-starts step $k$. The \textbf{Three-State Reuse (3SR)} method uses per-position weighting:
+\begin{equation}
+h^{(0),k} = \alpha^k \cdot h^{(S),k-1} + (1-\alpha^k) \cdot z^k,
+\end{equation}
+where $\alpha^k \in [0,1]^L$ depends on each position's status: $\alpha=1$ for unchanged visible tokens, $\alpha \in [0.6, 0.9]$ for still-masked tokens, and $\alpha \in [0, 0.3]$ for newly revealed positions. Crucially, 3SR requires \textbf{no retraining}---it is a pure inference-time optimization.
+
+\paragraph{Training.}
+The standard masked diffusion language model (MDLM) ELBO objective is used:
+\begin{equation}
+\mathcal{L}(\theta) = \mathbb{E}_{t \sim U(0,1)} \mathbb{E}_{x_t} \Bigl[\frac{1}{t} \sum_{i:\, x_t^i = [\mathrm{MASK}]} -\log p_\theta(x_0^i \mid x_t)\Bigr].
+\end{equation}
+Loop iterations during training are sampled as $S = \max(1, N)$ with $N \sim \mathrm{Poisson}(8)$, and only the final $\min(S, 4)$ iterations receive gradients (truncated BPTT).
+
+\subsection{Results}
+\paragraph{Looped vs.\ Non-Looped.}
+At 370M parameters, looping improves ELBO from 3.128 to 2.977 nats/token, doubles math accuracy (3.5\% $\to$ 7.2\%), and boosts reasoning primitives from 24.9\% to 61.9\%. At 1.3B, ELBO improves from 2.835 to 2.699, math from 15.5\% to 21.2\%, and core reasoning from 17.9\% to 24.1\%.
+
+\paragraph{Horizontal Carries.}
+On unconditional generation (170M, OpenWebText, $T{=}256$ steps), SCMDM reduces generative perplexity from 49.2 to 41.7 at $S{=}8$, and Soft-Masked reaches 34.1 with 3SR at $S{=}2$, closing 40--44\% of the gap to natural text. Carries are beneficial only with $\geq 128$ denoising steps; at $\leq 16$ steps they degrade performance because too many tokens unmask simultaneously, making prior predictions unreliable.
+
+\paragraph{Vertical Carries and Compute Reduction.}
+Carried states reach convergence $\sim$20$\times$ faster than cold initializations. With $S{=}2$ + full loop-state reuse, models match $S{=}8$ saturation performance on GSM8K using only 32 block passes per step (vs.\ 80 at $S{=}8$)---a 60\% reduction in per-step compute.
+
+\paragraph{Math Reasoning (1.3B, GSM8K).}
+After math annealing ($\sim$3B tokens, 50\% math mix), SCMDM with both horizontal and vertical carries achieves competitive accuracy at $S{=}2$ compared to $S{=}8$ without carries, confirming that carries enable aggressive loop-count reduction on downstream tasks.
+
+\subsection{Limitations}
+\begin{itemize}
+  \item Single-seed pretraining at 1.3B limits statistical confidence.
+  \item Horizontal carries hurt at $\leq 16$ denoising steps, requiring careful schedule tuning.
+  \item All carry mechanisms were post-hoc additions; training with carries from scratch remains unexplored and could yield different results.
+  \item Only two loop-iteration counts ($S{=}2$, $S{=}8$) were tested at 170M scale.
+  \item No direct wall-clock latency measurements or comparisons to autoregressive baselines of equivalent size.
+\end{itemize}
+
+\subsection{Relevance}
+This paper advances the diffusion LLM line by showing that the denoising trajectory can be made dramatically more efficient through state reuse---a contribution orthogonal to improvements in noise schedules, samplers, or masking strategies. The finding that looping more than doubles reasoning primitive accuracy at 370M validates looped architectures for discrete diffusion. The 3SR vertical carry is particularly impactful as a \textbf{training-free inference optimization} that cuts loop iterations by 75\% (from $S{=}8$ to $S{=}2$) while preserving quality, opening a new dimension for test-time compute allocation in diffusion LLMs.
+
+\section{Follow-up Research Directions}
+
+\subsection{Adaptive Per-Step Loop Budgets with Carry-Aware Scheduling}
+\textbf{Gap:} The paper uses a fixed loop count $S$ at all denoising steps, despite carry-state convergence speed varying dramatically across the denoising trajectory: early steps (heavy masking) need more iterations than late steps (nearly complete sequences). Similarly, horizontal carries are only beneficial beyond 128 denoising steps, suggesting schedule-dependent utility.
+
+\textbf{Approach:} Design an \textit{adaptive loop scheduler} that monitors carry-state convergence (e.g., the normalized movement distance metric from Section 4.3 of the paper) and allocates more iterations to steps where the carry state is stale (e.g., after many tokens unmask simultaneously) while aggressively reducing iterations at steps with high carry quality. A lightweight convergence predictor---trained on the movement distance statistics collected during generation---could predict the optimal $S^k$ per step $k$, potentially halving total compute beyond the already aggressive $S{=}2$ + 3SR regime.
+
+\textbf{Feasibility:} High. The convergence metrics are already computed in the paper; the main engineering challenge is making the scheduler's overhead negligible compared to the savings. The 3SR weight schedules already hint at step-dependent adaptation---this direction simply generalizes it to loop depth.
+
+\subsection{Learned Bidirectional Carries for Diffusion Planning}
+\textbf{Gap:} Current carries are unidirectional (step $k{-}1 \to k$). In planning or constrained-generation tasks, later denoising steps may reveal tokens that inform earlier positions (e.g., a closing bracket constrains what can appear earlier). The strictly forward carry cannot propagate such backward dependencies along the denoising timeline.
+
+\textbf{Approach:} Introduce a \textit{bidirectional carry pass} at a coarser temporal scale: every $M$ denoising steps, run a lightweight backward refinement pass that propagates the current hidden state to previously generated positions, analogous to bidirectional decoding in non-autoregressive translation. This could be combined with the SCMDM prediction-carry mechanism---backward-carrying the refined prediction distribution to allow positions to ``reconsider'' early commitments. The Soft-Masked gating mechanism already provides an adaptive blending weight that could be extended with a directionality parameter.
+
+\textbf{Feasibility:} Moderate. Backward carries break the standard forward-only denoising semantics and would require careful handling to avoid disrupting the MDLM ELBO training guarantee. A practical starting point would be a post-hoc refinement stage (similar to how 3SR is inference-only) applied every $M{=}16$ steps.
+
+\subsection{Carry-Aware Knowledge Distillation from Deep to Shallow Diffusion LLMs}
+\textbf{Gap:} The paper demonstrates that carries allow $S{=}2$ to match $S{=}8$ quality, but the base transformer block count $n_r$ is fixed. A natural extension is to simultaneously compress the core block count while leveraging carries to compensate, enabling much smaller models that match larger ones' effective depth.
+
+\textbf{Approach:} Train a \textit{carry-aware student} ($n_r{=}2$, $S{=}4$, with both carries) to match a teacher ($n_r{=}8$, $S{=}8$, without carries) using a two-stage distillation: (1)~align the student's carry-augmented hidden states to the teacher's converged loop states via an $\ell_2$ loss on the hidden representations, and (2)~match the per-step prediction distributions via KL divergence. The carry mechanisms effectively give the student ``memory'' of teacher-quality representations from prior steps, compensating for its shallower per-step computation. The 3SR vertical carry ensures the student's loop converges faster despite fewer core blocks.
+
+\textbf{Feasibility:} High. All components exist---MDLM distillation has been demonstrated (e.g., TIDE, AgentOPSD), and the carry framework is architecture-agnostic. The key experiment is measuring how much core depth can be traded for carry quality before hitting a quality floor.
+
+\section{Conclusion}
+Angelis et al.\ identify a fundamental inefficiency in looped diffusion language models---the cold restart of loop state between denoising steps---and provide a comprehensive solution through horizontal and vertical state carries. The controlled comparison establishing looping's benefits for reasoning (61.9\% vs.\ 24.9\% primitives at 370M) is itself a significant contribution. The vertical carry (3SR) stands out as a training-free inference optimization that reduces loop iterations by 75\% while preserving quality, and the horizontal carries (especially SCMDM and Soft-Masked) close 40--44\% of the gap to natural text perplexity. These findings open a new dimension for compute allocation in diffusion LLMs, complementing existing work on denoising schedules, masking strategies, and speculative decoding.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{1}
+\bibitem{angelis2026loop}
+Emmanouil Angelis, Tobias Hoppe, Vincent Pauline, Kalyan Varma Nadimpalli, and Stefan Bauer.
+\newblock Don't Restart the Loop: Carrying State in Looped Diffusion Language Models.
+\newblock \emph{arXiv preprint arXiv:2612.24815}, 2026.
+\end{thebibliography}
+
+\end{document}
