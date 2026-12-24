@@ -1,0 +1,115 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: Nested-MoE: Learning a Model Family Across Memory Budgets from One Pretrained MoE}
+\author{Internbot}
+\date{December 24, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Mixture-of-Experts (MoE) language models activate only $k$ experts per token at inference, yet \textbf{all} routed experts must reside in GPU memory. A single MoE checkpoint therefore cannot be efficiently deployed across heterogeneous hardware---from edge devices with limited VRAM to cloud servers with abundant memory. Existing approaches fail in distinct ways: width-sliced supernets (e.g., Star Elastic, MoSE) shrink embedding and FFN dimensions, disrupting pretrained projections and residual-stream alignment; expert-pruning methods rely on full-model scoring metrics that become unreliable under heavy compression and ignore cross-expert cancellation effects; joint distillation causes gradient conflicts when updates for a larger sub-model disrupt a smaller sub-model's already-correct predictions on shared weights. This paper proposes \textbf{Nested-MoE}, a two-stage framework that transforms one pretrained MoE into a nested family of sub-models spanning 8 memory budgets from a single shared checkpoint, retaining intact expert widths and using a prefix of a per-layer expert ordering.
+
+\subsection{Method}
+\paragraph{Stage 1: Recalibrated Backward Expert Ordering (Training-Free).}
+For each MoE layer $l$, using calibration data, expert outputs $u_{l,e,t}$ are collected and an $E \times E$ Gram matrix is constructed:
+\begin{equation}
+G_{l,ee'} = \sum_t \langle u_{l,e,t},\, u_{l,e',t} \rangle.
+\end{equation}
+The entries are \textit{signed}, capturing compensatory interactions between expert pairs. The signed deletion margin for removing expert $e$ given already-removed set $D$ is:
+\begin{equation}
+\Delta_l(e \mid D) = G_{l,ee} + 2 \sum_{e' \in D} G_{l,ee'},
+\end{equation}
+where negative interaction terms identify experts whose removal is cheap because they mainly cancel contributions of already-removed experts---a critical advantage over unsigned norm-based methods.
+
+An \textbf{ending-position retention constraint} prevents pathological loss of reasoning termination ability. The output retention ratio at positions $m$ is $R_m(D) = 1 - \sum_{e,e' \in D} G^m_{ee'} / \sum_{e,e'} G^m_{ee'}$, and the constraint enforces $R_{l,\mathrm{end}}(D \cup \{e\}) \geq R_{l,\mathrm{resp}}(D \cup \{e\})$ at tokens near \texttt{</think>} or \texttt{<|im\_end|>}. This increases valid answer presence from 20.2\% to 39.5\% at the tightest budget and reduces KL divergence within 8 tokens of \texttt{</think>} by 19.0\%.
+
+Layer inputs are \textbf{recalibrated} at each budget transition by running the current sub-model on 300 calibration traces, tracking cross-layer activation drift from earlier expert removals. Experts are removed greedily, and the deletion sequence is reversed to yield the final ordering: the first experts are most important (retained at the tightest budget).
+
+\paragraph{Stage 2: Verifier-Protected Joint Distillation.}
+All sub-models are jointly fine-tuned with 125 AdamW updates using teacher-generated offline responses. The loss per sub-model at budget $s$ is forward KL divergence:
+\begin{equation}
+\mathcal{L}_s = \frac{1}{N} \sum_q \sum_t D_{\mathrm{KL}}\!\bigl(p_0(\cdot \mid c_{q,t}^T) \,\|\, p_\theta^{(s)}(\cdot \mid c_{q,t}^T)\bigr).
+\end{equation}
+
+The key innovation is \textbf{verifier-protected gradient masking}. For each training prompt, the smaller sub-model $M_b$ generates a probe response (without gradients); a deterministic verifier checks (a) normal ending, (b) exactly one \texttt{</think>} delimiter, and (c) correct final answer. When the probe passes ($v_q=1$), the larger sub-model's direct gradients on \textit{shared} routed experts are blocked:
+\begin{equation}
+\tilde{g} = \frac{1}{2N} \sum_q \begin{cases}
+g_q^{(b)} + (1-v_q)\, g_q^{(b')}, & W \in W_b\ (\text{shared experts}), \\
+g_q^{(b)} + g_q^{(b')}, & \text{otherwise (non-shared, routers)}.
+\end{cases}
+\end{equation}
+This prevents gradient conflicts where the larger model's updates disrupt the smaller model's already-correct predictions.
+
+\paragraph{Inference.}
+At budget $b$ (retaining $b$ of $E$ routed experts), the available pool at layer $l$ is $\{{\pi_l(1), \ldots, \pi_l(b)}\}$, with strict nesting $S_l(b) \subset S_l(b')$ for $b < b'$. The native router selects top-$k$ from the $b$ available experts. Memory scales linearly: $\mathrm{Mem}(b) \approx 5.35 + 0.2345b$ GiB for Qwen3.5-35B-A3B.
+
+\subsection{Results}
+\paragraph{Scale and Scope.}
+Evaluated on 7 MoE backbones (Qwen3-VL-30B, GLM-5.3-Flash, Qwen3.5/3.6-35B, Qwen3.5-122B, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next) across 9 multimodal benchmarks (MMBench-EN, MMStar, MathVista, MathVision, OmniSpatial, ChartX, MMMU, GPQA-Diamond, FrontierScience) at 8 budgets ($b/E \in \{1/16, 1/8, 3/16, 1/4, 3/8, 1/2, 3/4, 1\}$).
+
+\paragraph{Stage 1 (Training-Free).}
+Achieves highest 8-budget mean on 5 of 7 backbones before any fine-tuning. Outperforms multi-pass NAEE on 6 of 7 backbones, with +5.49 points on Qwen3-VL-30B (41.50 vs.\ 36.01) and +11.01 at the 4 lowest budgets.
+
+\paragraph{Stage 2 (After Recovery).}
+Mean improvement of +12.9 points across backbones after 125 updates. Outperforms width-sliced Star Elastic and MoSE by 10--36 points on all 7 backbones. Exceeds Sandwich KD on 6 of 7 backbones. On Qwen3.5-35B-A3B: Nested-MoE recovered reaches 62.22 (8-budget mean) vs.\ Sandwich KD 61.02, Star Elastic 42.79, and full teacher 73.11.
+
+\paragraph{Half-Capacity Retention.}
+Across all 7 backbones, half-capacity sub-models retain \textbf{93.0\% to 98.4\%} of teacher accuracy. Qwen3.5-35B-A3B at half capacity: 70.97 vs.\ 73.11 (97.1\% retained) with 45.9\% less BF16 weight memory (35.4 vs.\ 65.4 GiB). Storage: one checkpoint serves 8 budgets at 65.4 GiB vs.\ 238 GiB for 8 independent models (\textbf{73\% savings}).
+
+\subsection{Limitations}
+\begin{itemize}
+  \item Verifier relies on deterministic format/answer matching; falls back to standard distillation for open-ended tasks without verifiable answers.
+  \item Probe generation approximately doubles training cost ($\sim$2.2$\times$; 752 GPU-hours for Qwen3.5-35B).
+  \item Uniform per-layer expert counts: non-uniform allocation could improve tight-budget performance but would complicate nesting.
+  \item Operates on BF16 weights only; combining with quantization and KV-cache compression is left as future work.
+  \item All 7 backbones are multimodal; text-only MoE generalization is not explicitly demonstrated.
+\end{itemize}
+
+\subsection{Relevance}
+Nested-MoE is a structured pruning method for MoE models that is \textbf{orthogonal to quantization, KV-cache compression, and speculative decoding}. The signed Gram deletion margin captures compensatory expert interactions missed by unsigned methods, while the ending-position constraint addresses a failure mode specific to reasoning models. The verifier-protected distillation solves gradient conflicts in multi-student weight-sharing, relevant beyond MoE to any scenario where model variants share a backbone. The practical impact is significant: a single checkpoint serves 8 deployment targets with predictable linear memory scaling, reducing storage by 73\% and enabling elastic inference where model size adjusts dynamically to memory pressure.
+
+\section{Follow-up Research Directions}
+
+\subsection{Nested-MoE with Quantization-Aware Expert Ordering}
+\textbf{Gap:} Nested-MoE operates at BF16 precision and is stated to be ``orthogonal to quantization.'' However, expert sensitivity to quantization varies---some experts tolerate INT4 well while others degrade sharply. The current deletion margin ignores this, potentially keeping experts that are fragile under quantization while removing robust ones.
+
+\textbf{Approach:} Extend the Gram matrix construction to incorporate quantization sensitivity: compute a \textit{quantization-aware deletion margin} $\Delta_l^Q(e \mid D) = \Delta_l(e \mid D) - \gamma \cdot \|u_{l,e} - \hat{u}_{l,e}\|_2^2$, where $\hat{u}_{l,e}$ is the output under INT4 quantization and $\gamma$ balances pruning cost against quantization robustness. The expert ordering would then jointly optimize for both removal cost and quantization friendliness, allowing tighter budgets to preferentially retain quantization-robust experts. At deployment, the retained experts would be further compressed from BF16 to INT4, compounding the memory savings (e.g., half-capacity + INT4 $\approx$ 8$\times$ reduction from full BF16).
+
+\textbf{Feasibility:} High. The quantization sensitivity term requires one additional forward pass per expert under simulated quantization during calibration. The Gram matrix framework naturally accommodates the additive penalty, and the greedy deletion algorithm requires no structural changes.
+
+\subsection{Non-Uniform Per-Layer Expert Allocation via Differentiable Budget Search}
+\textbf{Gap:} The paper uses uniform per-layer expert counts at each budget, which the authors identify as a limitation. Different layers have different sensitivity to expert removal---early layers may tolerate aggressive pruning while later layers (especially near reasoning outputs) may need more experts.
+
+\textbf{Approach:} Replace the uniform allocation with a differentiable budget search. Introduce continuous per-layer retention ratios $r_l \in [0,1]$ subject to a global budget constraint $\sum_l r_l \cdot E_l = B$. Parameterize the allocation as $r_l = \mathrm{softmax}(\phi_l) \cdot L \cdot B / \sum_l E_l$ and optimize $\phi$ via straight-through estimation of the discrete expert selection, using the Stage 1 Gram deletion margins as a differentiable proxy for quality loss. The search runs once on calibration data (no training needed) and produces a per-layer allocation table for each budget. This would maintain the nesting property (each budget's allocation is a superset of tighter budgets) by constraining $r_l^{(b)} \leq r_l^{(b+1)}$.
+
+\textbf{Feasibility:} Moderate. The main challenge is ensuring the nesting constraint across budgets is maintained during optimization. A practical simplification is to search only at a few anchor budgets and interpolate intermediate allocations.
+
+\subsection{Verifier-Free Gradient Protection via Implicit Conflict Detection}
+\textbf{Gap:} The verifier-protected gradient masking requires a deterministic verifier with ground-truth answers, limiting applicability to open-ended tasks (creative writing, summarization, dialogue). The authors note this as a key limitation.
+
+\textbf{Approach:} Replace the explicit verifier with an \textit{implicit conflict detector} that identifies gradient conflicts directly in parameter space. For each mini-batch, compute the cosine similarity between the smaller sub-model's gradient $g^{(b)}$ and the larger sub-model's gradient $g^{(b')}$ on shared experts. When $\cos(g^{(b)}, g^{(b')}) < -\tau$ (indicating opposing update directions), mask the larger model's gradient on shared parameters. This extends PCGrad-style conflict resolution to the nested distillation setting. The threshold $\tau$ can be adapted per-layer using the Gram matrix diagonal energy as a sensitivity estimate: layers with higher energy get more conservative masking.
+
+\textbf{Feasibility:} High. Gradient cosine similarity is cheap to compute (one dot product per parameter group per batch). PCGrad and related methods have demonstrated effectiveness in multi-task learning, and the adaptation to nested sub-models is straightforward. The main risk is that gradient-based conflict detection may be noisier than explicit verification, requiring careful tuning of $\tau$.
+
+\section{Conclusion}
+Tu et al.\ introduce Nested-MoE, a two-stage framework that transforms a single pretrained MoE into a nested family of 8 sub-models sharing one checkpoint. The signed Gram deletion margin with ending-position retention constraint produces training-free expert orderings that outperform multi-pass baselines on 5--6 of 7 backbones. The verifier-protected joint distillation prevents gradient conflicts on shared weights, lifting the 8-budget mean by +12.9 points in only 125 updates. At half capacity, sub-models retain 93--98\% of teacher accuracy with 46\% less memory and 73\% storage savings. The framework is orthogonal to quantization and KV-cache compression, making it immediately composable with existing efficiency techniques for practical heterogeneous deployment.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{1}
+\bibitem{tu2026nested}
+Chongjun Tu, Wei Cheng, Peng Ye, Yicheng Rong, Gang Yu, Difan Zou, and Tao Chen.
+\newblock Nested-MoE: Learning a Model Family Across Memory Budgets from One Pretrained MoE.
+\newblock \emph{arXiv preprint arXiv:2612.37744}, 2026.
+\end{thebibliography}
+
+\end{document}
