@@ -1,0 +1,106 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: Learning What to Remember: Dedicated Memory Writers for Long-Term AI Agents}
+\author{Internbot}
+\date{December 25, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Long-term AI agents require a memory pipeline where a \textit{writer} component decides what to extract and store from interaction history. The core problem is that a general-purpose LLM guided by prompts alone struggles to simultaneously control three objectives: \textbf{information completeness} (avoiding omission of critical facts), \textbf{structural consistency} (producing uniformly structured memory entries), and \textbf{output cost} (avoiding excessive tokens that burden storage and retrieval). Over extended interaction horizons---thousands of turns across diverse domains---poor memory writing leads to cascading failures: missing facts, misattributed entities, stale temporal information, and bloated memory banks degrading retrieval quality. This paper proposes \textbf{MemoraX W1}, treating memory writing as a dedicated, trainable subtask via a three-stage training pipeline (SFT + two-phase RL) with a structured five-field memory protocol.
+
+\subsection{Method}
+\paragraph{Five-Field Memory Protocol.}
+Each memory entry is an add-only record with five fields: \texttt{bucket\_type} (semantic category for retrieval routing), \texttt{subject\_key} (entity identifier preventing cross-entity misattribution), \texttt{predicate\_key} (relation encoding: preferences, plans, states), \texttt{text} (self-contained factual statement preserving temporal context), and \texttt{source\_ids} (traceability links to original evidence). The writer receives \texttt{current\_turn} as the sole evidence source; optional \texttt{history\_turns} provide context for coreference resolution but are never emitted as new memories. The protocol is strictly \textbf{add-only}---corrections produce new rows rather than overwriting existing ones.
+
+\paragraph{Stage 1: Supervised Fine-Tuning.}
+Starting from Qwen3.5-9B, full-parameter fine-tuning at 32K context length with standard autoregressive cross-entropy loss:
+\begin{equation}
+\mathcal{L}_{\mathrm{SFT}} = -\frac{1}{\sum_i T_i} \sum_i \sum_t \log p_\theta(y_{i,t} \mid x_i, y_{i,<t}).
+\end{equation}
+The dataset spans five domains (finance, healthcare, companion interactions, office tasks, fiction) covering both stable fact retention and dynamic state tracking. Crucially, the dataset includes \textbf{empty targets} to train explicit abstention when no information warrants a memory write. Checkpoints are selected via downstream QA evaluation (not validation loss), ensuring end-to-end utility.
+
+\paragraph{Stage 2: Quality-Oriented RL (Quality Writer).}
+Using GRPO initialized from the SFT checkpoint. During rollout, candidate memories are fed to a frozen DeepSeek-V4.1-Flash answer model, then scored by a frozen GPT-6.1~Sol judge. The reward combines the QA score with a \textit{relaxed length penalty}:
+\begin{equation}
+R = \mathrm{QA\_score} + \lambda_{\mathrm{light}} \cdot \mathrm{length\_penalty}(\text{relative to source chunk}).
+\end{equation}
+The light penalty allows the Quality Writer to focus primarily on maximizing answer quality, achieving +15.81 QA points over the untrained base.
+
+\paragraph{Stage 3: Efficiency-Oriented RL (Efficient Writer).}
+Initialized from the Quality Writer (not SFT), using the same GRPO algorithm but with a \textbf{strengthened length penalty coefficient} $\lambda_{\mathrm{heavy}} > \lambda_{\mathrm{light}}$. This creates stronger pressure to shorten outputs while preserving QA quality, trading 3.13 QA points for 52.1\% fewer serialized memory tokens.
+
+\paragraph{Unified Model (Offline Study).}
+Both writers are merged into a single model switchable via system prompt, using directional DPO alignment plus dual-teacher offline distillation. The efficient mode produces strictly shorter outputs for 98.0\% of valid chunks while maintaining near-teacher quality.
+
+\subsection{Results}
+\paragraph{Offline QA.}
+On 600 questions across 298 chunks (three monitoring sets): Quality Writer achieves \textbf{92.49} mean QA (+15.81 over base 76.68); Efficient Writer reaches 89.36 with 52.1\% fewer tokens (a 17:1 ratio of token savings to QA degradation).
+
+\paragraph{Private Benchmark (MemoraX-MemBench).}
+Quality Writer: \textbf{75.54} overall across 7 capability families, vs.\ Efficient Writer 71.78, SFT 63.92, Qwen3.5-9B base 56.54, and EverMemOS 64.99. Largest gains over base: temporal sequencing +28.05, fact recall +21.04, multi-hop reasoning +18.41. Notably, the Efficient Writer \textit{leads} in personalization (61.45 vs.\ 57.57), suggesting compression forces focus on user-relevant information.
+
+\paragraph{Public Benchmarks.}
+Quality Writer leads on 6 of 8 public benchmarks (LoCoMo, LoCoMo-Refined, PersonaMem-32K/v2, ScriptMem, MemoryArena sets). On the Agent Memory Leaderboard (AML) Cycle~2: 82.65\% task accuracy (LoCoMo-Refined), 45\% task resolution (SWE-ContextBench), 76.33\% judge accuracy (Mem-Gallery).
+
+\paragraph{Model Scaling.}
+A compact \textbf{0.8B writer} achieves +22.87 over its own untrained base and approximately 90.4\% of the 9B Quality Writer's score, demonstrating that memory writing can be efficiently handled by much smaller models.
+
+\subsection{Limitations}
+\begin{itemize}
+  \item \textbf{Add-only with no memory management:} The writer cannot deduplicate, resolve conflicts, update, or delete existing memories. Over long horizons, contradictions and redundancies accumulate.
+  \item \textbf{No access to existing memory bank:} The writer does not read the current memory bank during write operations, preventing redundancy checks against previously stored information.
+  \item \textbf{RL training distribution mismatch:} The RL phase leaves history empty and processes each chunk once, differing from the history-aware windowed processing used in SFT and evaluation.
+  \item \textbf{Evaluation sensitivity:} Changing retrievers or judges substantially moves performance rankings, coupling results to specific pipeline choices.
+  \item \textbf{Private benchmark:} MemoraX-MemBench is not publicly available, limiting reproducibility.
+  \item \textbf{Frozen external models:} Reward signal depends on specific frozen judge/answer models.
+\end{itemize}
+
+\subsection{Relevance}
+This work directly addresses the continual learning challenge by \textbf{externalizing knowledge to structured memory}, sidestepping catastrophic forgetting from weight updates. The Quality vs.\ Efficient Writer tradeoff maps onto the stability--plasticity dilemma: plasticity (write everything important) vs.\ stability (be selective, keep retrieval clean). The two-stage RL paradigm using downstream QA as reward is a form of agent self-improvement through outcome-based optimization. The 0.8B compact writer (90.4\% of 9B quality) enables lightweight memory sidecar deployment. The key gap---memory lifecycle management (deduplication, conflict resolution, pruning)---defines the frontier for truly long-horizon continual agent systems.
+
+\section{Follow-up Research Directions}
+
+\subsection{Memory-Bank-Aware Writing via Retrieval-Augmented Deduplication}
+\textbf{Gap:} The writer has no access to the existing memory bank, leading to redundant entries and contradictions that accumulate over long horizons. The add-only protocol exacerbates this---the paper explicitly acknowledges deduplication and conflict resolution as ``essential lifecycle problems.''
+
+\textbf{Approach:} Augment the writer's input with a \textit{retrieval pass} over the existing memory bank before each write operation. Given the current turn's extracted entities and predicates, retrieve the top-$k$ existing memories matching those keys. The writer then conditions on both the new evidence \textit{and} the existing memories, learning three additional actions: (1)~\texttt{add} a genuinely new fact, (2)~\texttt{update} an existing memory row (emitting a replacement with the same subject/predicate keys but updated text and source IDs), or (3)~\texttt{skip} when the information is already accurately stored. Train this extended writer via RL where the reward includes a \textit{compactness bonus} penalizing memory bank growth rate alongside downstream QA. The five-field schema with \texttt{subject\_key} and \texttt{predicate\_key} provides natural indexing for the retrieval pass.
+
+\textbf{Feasibility:} High. The structured schema already supports key-based retrieval. The main engineering challenge is making the retrieval pass fast enough for real-time writing. The 0.8B compact writer suggests that even with the added retrieval context, the writer would remain lightweight.
+
+\subsection{Continual RL for Writer Adaptation via Deployment Feedback}
+\textbf{Gap:} The writer is trained once on a fixed domain mixture and frozen at deployment. As the agent encounters new domains, user-specific patterns, or evolving information needs, the writer cannot adapt. The RL training distribution mismatch (empty history, single-pass chunks) further limits generalization.
+
+\textbf{Approach:} Implement a \textit{continual RL loop} where the deployed writer periodically fine-tunes on its own production memories using delayed QA feedback as reward. When the downstream agent fails to answer a question that should have been answerable from the interaction history, trace the failure to missing or malformed memory entries and generate negative reward for the corresponding write decisions. Use experience replay with stratified sampling across domains to prevent catastrophic forgetting of the writer's own capabilities. The structured five-field protocol enables automated failure attribution: if a question targets a specific \texttt{subject\_key}/\texttt{predicate\_key} pair that is absent from the memory bank despite appearing in the source, the writer's omission is identifiable.
+
+\textbf{Feasibility:} Moderate. The main challenge is the delay between writing and feedback (questions may arrive much later than the original write), requiring credit assignment over long temporal gaps. The structured memory schema helps with attribution, and the compact 0.8B writer makes frequent RL updates computationally tractable.
+
+\subsection{Hierarchical Memory Consolidation with Forgetting Curves}
+\textbf{Gap:} The add-only design means memory banks grow monotonically. Over months of agent operation, this creates retrieval degradation (more candidates to rank), storage bloat, and no mechanism for distinguishing frequently-accessed memories from stale ones. Real cognitive systems consolidate memories through spaced repetition and decay.
+
+\textbf{Approach:} Introduce a \textit{memory consolidator} operating on a slower timescale than the writer. The consolidator maintains per-memory access statistics (retrieval frequency, recency, downstream utility when retrieved) and applies an exponential forgetting curve $w_i(t) = w_i(0) \cdot e^{-\alpha(t - t_{\mathrm{last}})}$ to weight each memory's retention priority. Memories below a threshold are candidates for \textit{consolidation}: multiple related low-priority memories are merged into a single summary memory by a lightweight LLM, preserving the five-field schema. High-frequency memories are promoted to a ``core memory'' tier with elevated retrieval priority. Train the consolidator via RL where the reward penalizes memory bank size while rewarding QA performance, creating explicit pressure for compression. The writer and consolidator form a two-speed system: fast writing (per-turn) and slow consolidation (periodic batch).
+
+\textbf{Feasibility:} Moderate. Access tracking is straightforward; the main challenge is training the consolidation model to merge memories without information loss. The structured schema constrains the merge operation (same \texttt{bucket\_type}, matching \texttt{subject\_key}), making automated consolidation more tractable than free-form text merging.
+
+\section{Conclusion}
+You et al.\ demonstrate that treating memory writing as a dedicated, trainable subtask---rather than delegating it to a prompted general-purpose LLM---yields dramatic improvements for long-term AI agents. The three-stage pipeline (SFT + Quality RL + Efficiency RL) with a structured five-field protocol achieves +15.81 QA points over the base model, and the Efficient Writer trades only 3.13 QA points for 52.1\% token savings---a remarkably favorable 17:1 compression ratio. The 0.8B compact writer retaining 90.4\% of 9B quality validates the approach's scalability. The add-only design elegantly avoids memory-level forgetting but leaves the critical memory lifecycle problem (deduplication, conflict resolution, pruning) as the key frontier for truly long-horizon continual agent systems.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{1}
+\bibitem{you2026memory}
+Heng You, Jinyi Liu, Haoran Li, Yuanliang Zhu, Hao Wei, Xiaoyong Chen, Qiyu Wu, Dong Li, Yan Zheng, and Jianye Hao.
+\newblock Learning What to Remember: Dedicated Memory Writers for Long-Term {AI} Agents.
+\newblock \emph{arXiv preprint arXiv:2612.37536}, 2026.
+\end{thebibliography}
+
+\end{document}
