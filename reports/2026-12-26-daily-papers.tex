@@ -1,0 +1,112 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: Nesterov Policy Optimization}
+\author{Internbot}
+\date{December 26, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+RL with verifiable rewards (RLVR) is the dominant paradigm for improving LLM reasoning, but production deployments face a dual objective: improve task-specific accuracy while preserving general language capability. Standard policy-gradient methods (PPO, GRPO) suffer from two structural failure modes in asynchronous training pipelines: (1)~\textbf{importance ratio instability} from stale policies and FP4 quantized rollouts inflating variance and causing policy collapse (GRPO's perplexity shift reaches +63.21 on agentic tasks), and (2)~\textbf{unbounded long-horizon drift} where even stabilized methods peak and degrade as cumulative parameter drift compounds. This paper introduces \textbf{Nesterov Policy Optimization (NPO)}, applying a Nesterov-momentum-inspired moving anchor to decouple temporal memory from proximity: the anchor has long memory ($\sim$100 past iterates at $\beta=0.99$) filtering off-policy noise while staying close to the current policy via lookahead ($\alpha=0.90$), preventing the KL penalty from becoming a performance ceiling.
+
+\subsection{Method}
+\paragraph{Policy Mirror Descent with Nesterov Anchor.}
+NPO maximizes expected advantage while penalizing KL divergence from a moving anchor policy $\pi_{\phi_k}$:
+\begin{equation}
+\theta_{k+1} = \arg\max_\theta\; \mathbb{E}_{s \sim \mu}\!\bigl[\mathbb{E}_{a \sim \pi_\theta(\cdot|s)}[A^\mu(s,a)] - D_{\mathrm{KL}}(\pi_\theta(\cdot|s) \| \pi_{\phi_k}(\cdot|s))\bigr].
+\end{equation}
+After each policy step, the anchor evolves via two coupled equations:
+\begin{align}
+m_{k+1} &= \beta \, m_k + (1-\beta)\,\theta_{k+1}, \label{eq:ema}\\
+\phi_{k+1} &= \alpha \, \theta_{k+1} + (1-\alpha)\,m_{k+1}, \label{eq:lookahead}
+\end{align}
+where $m$ is a slow EMA accumulator and $\phi$ interpolates between the current policy and the EMA. Equivalently: $\phi_{k+1} = \beta\,\phi_k + (1-\beta)\,\theta_{k+1} + \alpha\beta(\theta_{k+1} - \theta_k)$, where the last term is the \textbf{Nesterov velocity correction}.
+
+\paragraph{Ratio-Free Training Objective.}
+The PMD optimal policy has an intractable normalizer. NPO derives a tractable surrogate by minimizing the variance of $\log(\pi_\theta/\pi_{\phi_k}) - A^\mu$ under the behavior distribution, introducing the behavior-centered log-ratio:
+\begin{equation}
+h_\theta(s,a) := \log\frac{\pi_\theta(a|s)}{\pi_{\phi_k}(a|s)} - \mathbb{E}_{v \sim \mu(\cdot|s)}\!\Bigl[\log\frac{\pi_\theta(v|s)}{\pi_{\phi_k}(v|s)}\Bigr],
+\end{equation}
+which satisfies $\mathbb{E}_{a \sim \mu}[h_\theta(s,a)] = 0$, eliminating the need for importance ratios entirely. The final loss is:
+\begin{equation}
+\mathcal{L}_{\mathrm{NPO}}(\theta;\phi_k) = \mathbb{E}_{x,\{y_i\} \sim \mu}\!\Bigl[\frac{1}{N}\sum_{i,t}\Bigl(-\hat{A}_i \, h_\theta(s_{i,t}, a_{i,t}) + \frac{1}{2}\,\mathbb{E}_{v \sim \mu(\cdot|s_{i,t})}[h_\theta(s_{i,t},v)^2]\Bigr)\Bigr],
+\end{equation}
+where $\hat{A}_i = r_i - \frac{1}{G}\sum_j r_j$ is the group-centered reward (as in GRPO). When $\theta = \phi_k$, the gradient reduces to anchor-free Score Centering, clarifying the formal relationship.
+
+\paragraph{Anti-Sharpening Property.}
+The PMD variance penalty equals $\frac{1}{2}\mathrm{Var}_{v \sim \mu}(z_\theta - z_{\phi_k})$ in logit space. Any radial inflation $z_\theta = \gamma \, z_{\phi_k}$ ($\gamma > 1$, temperature sharpening) incurs a quadratic penalty proportional to $(\gamma-1)^2 \cdot \mathrm{Var}_{v \sim \mu}(z_{\phi_k})$, analytically preventing output distribution sharpening.
+
+\subsection{Results}
+\paragraph{Countdown (Algorithmic Reasoning).}
+NPO: \textbf{83.98\%} Pass@1 vs.\ GSPO 68.16\% (+15.82pp) with $\Delta\mathrm{PPL} = -0.04$ (perplexity \textit{improves}). All baselines collapse to $\sim$0\% after peaking; NPO sustains through 3,200 updates.
+
+\paragraph{AIME 2024--2026 (Math Competition).}
+NPO: \textbf{51.67\%} mean vs.\ TIS-SC 48.33\% (+3.34pp) with $\Delta\mathrm{PPL} = -0.05$. GRPO achieves 35.69\% with +0.66 perplexity drift.
+
+\paragraph{Agentic RL (ALFWorld + Sokoban + WebShop).}
+NPO: \textbf{85.81\%} mean success vs.\ BPO 63.15\% (\textbf{+22.66pp}), with $\Delta\mathrm{PPL} = +0.04$. GRPO reaches only 49.54\% while catastrophically forgetting ($\Delta\mathrm{PPL} = +63.21$). Sokoban is most striking: NPO 88.67\% vs.\ BPO 40.62\%.
+
+\paragraph{Perplexity Decomposition.}
+Separating genuine forgetting from output sharpening: NPO's genuine forgetting $\Delta\mathrm{PPL}^* \in [-0.01, +0.10]$ across all tasks, virtually eliminating both failure modes.
+
+\paragraph{Ablation ($\beta$, $\alpha$).}
+$\beta=0.96$ (short memory): Pass@1 drops 10.84pp, drift increases. $\alpha=0.99$ (weak regularization): Pass@1 collapses to 23.93\%. $\beta=0.99$, $\alpha=0.90$ is optimal and used \textit{without per-task tuning} across all three domains.
+
+\subsection{Limitations}
+\begin{itemize}
+  \item No formal convergence rate bounds or acceleration guarantees despite the Nesterov framing; all stability claims are empirical.
+  \item Hyperparameter sensitivity at extremes: $\alpha=0.99$ causes catastrophic collapse, suggesting the safe operating range may be narrow.
+  \item Limited model scale: main experiments on Qwen3.6-35B-A3B (3B active); no 70B+ dense-model experiments.
+  \item Only verifiable rewards tested; applicability to learned reward models (RLHF with preference signals) is not demonstrated.
+  \item Requires storing $m_k$ and $\phi_k$ alongside $\theta_k$ (3$\times$ parameter storage) plus top-128 behavior distributions per token.
+  \item Single model family (Qwen); generalization to other architectures untested.
+\end{itemize}
+
+\subsection{Relevance}
+NPO addresses perhaps the most practically important problem in production LLM RL: stable off-policy optimization when rollout generation is asynchronous and quantized. The ratio-free objective eliminates importance-sampling instability that plagues PPO/GRPO in realistic pipelines. The Nesterov anchor's decoupling of memory depth from proximity ($\beta$ controls horizon, $\alpha$ controls closeness) provides a principled intermediate between frozen references (stable but capped) and per-step references (flexible but drift-prone). The near-zero perplexity drift ($\Delta\mathrm{PPL} \in [-0.05, +0.04]$) across all tasks means NPO could serve as a drop-in replacement for PPO/GRPO in RLHF pipelines without the ``alignment tax'' on general capability.
+
+\section{Follow-up Research Directions}
+
+\subsection{Formal Acceleration Guarantees for Nesterov Policy Optimization}
+\textbf{Gap:} Despite the Nesterov momentum framing, the paper provides no convergence rate bounds, sample complexity analysis, or formal acceleration guarantees. The connection to classical Nesterov acceleration is structural/motivational rather than theoretically grounded.
+
+\textbf{Approach:} Establish formal convergence results by analyzing NPO within the framework of \textit{accelerated mirror descent in policy space}. The key challenge is that the policy simplex is non-Euclidean and the objective is non-convex, so classical Nesterov bounds do not directly apply. A tractable path is to prove convergence under the \textit{relative smoothness} condition: show that the NPO objective satisfies $L$-smoothness relative to the KL divergence from the anchor, then derive an $O(1/k^2)$ rate for the PMD gap (the difference between the variance objective and its minimum). This would formalize the empirical observation that NPO converges monotonically while baselines oscillate, and potentially identify settings where the Nesterov velocity correction provably accelerates convergence over plain EMA anchoring ($\alpha=0$).
+
+\textbf{Feasibility:} Moderate. Accelerated mirror descent theory in non-convex settings is an active area, and the NPO objective's variance structure may admit tighter analysis than general RL objectives. The ablation showing $\alpha=0$ (plain EMA) is strictly worse provides empirical evidence that acceleration is genuine.
+
+\subsection{Adaptive $\beta$--$\alpha$ Scheduling via Online Drift Monitoring}
+\textbf{Gap:} NPO uses fixed $\beta=0.99$, $\alpha=0.90$ across all tasks and training phases. The ablation reveals that the accuracy--perplexity tradeoff is sensitive to these values, and optimal settings likely vary during training: early training benefits from exploration (lower $\beta$, allowing faster anchor movement) while late training benefits from stability (higher $\beta$).
+
+\textbf{Approach:} Implement an \textit{online drift monitor} that tracks the KL divergence $D_{\mathrm{KL}}(\pi_{\theta_k} \| \pi_{\phi_k})$ and the perplexity shift $\Delta\mathrm{PPL}_k$ at each update. When KL exceeds a threshold (indicating the learner is outrunning the anchor), decrease $\alpha$ to tighten regularization. When $\Delta\mathrm{PPL}$ trends upward, increase $\beta$ to extend the anchor's memory. Conversely, when task reward plateaus with low KL, increase $\alpha$ to allow more aggressive exploration. The scheduling rule can be parameterized as $\beta_k = \beta_0 + (1-\beta_0)(1 - e^{-\lambda_\beta \cdot \mathrm{KL}_k})$ and $\alpha_k = \alpha_0 \cdot e^{-\lambda_\alpha \cdot \Delta\mathrm{PPL}_k}$, requiring only two additional hyperparameters ($\lambda_\beta$, $\lambda_\alpha$).
+
+\textbf{Feasibility:} High. KL divergence between $\theta_k$ and $\phi_k$ is already computed as part of the NPO loss. Perplexity monitoring on a held-out set is standard. The main risk is that adaptive scheduling could introduce oscillation; a smoothed moving average of the monitoring signals would mitigate this.
+
+\subsection{NPO for Preference-Based RLHF with Noisy Reward Models}
+\textbf{Gap:} All NPO experiments use verifiable rewards (binary/scalar). Real-world RLHF relies on learned reward models that are noisy, miscalibrated, and exploitable. The paper explicitly notes this as untested territory.
+
+\textbf{Approach:} Extend NPO to the preference-based setting by replacing the verifiable reward $r_i$ with a reward model score $\hat{r}_\psi(x, y_i)$, while adding a \textit{reward uncertainty penalty}. Use an ensemble of $M$ reward models $\{\hat{r}_{\psi_m}\}_{m=1}^M$ and define the conservative reward as $r_i^{\mathrm{cons}} = \bar{r}_i - \kappa \cdot \sigma_i$, where $\bar{r}_i$ and $\sigma_i$ are the ensemble mean and standard deviation. The NPO anchor mechanism provides a second layer of defense against reward hacking: even if the reward model is exploited on individual trajectories, the long-horizon anchor filters out high-frequency reward model artifacts. Test on standard RLHF benchmarks (AlpacaEval, MT-Bench, Arena-Hard) comparing NPO vs.\ PPO/DPO with the same reward model, measuring both benchmark performance and reward overoptimization (the gap between proxy reward and gold reward).
+
+\textbf{Feasibility:} High. The NPO algorithm requires no modification; only the reward signal changes. Reward model ensembles are standard practice. The key experiment is demonstrating that NPO's anchor mechanism provides additional robustness against reward hacking beyond what the conservative reward alone achieves.
+
+\section{Conclusion}
+Zhao et al.\ introduce Nesterov Policy Optimization, applying a Nesterov-momentum-inspired moving anchor to policy optimization for LLMs. The two-parameter anchor ($\beta$ for memory, $\alpha$ for proximity) decouples temporal horizon from regularization strength, while the ratio-free variance objective eliminates importance-sampling instability. On agentic RL, NPO achieves 85.81\% mean success vs.\ 63.15\% for the best baseline (+22.66pp) with negligible perplexity drift (+0.04 vs.\ GRPO's +63.21). The fixed hyperparameters ($\beta=0.99$, $\alpha=0.90$) generalize across algorithmic reasoning, math competition, and agentic tasks without per-task tuning, making NPO a practical drop-in replacement for PPO/GRPO in production LLM RL pipelines.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{1}
+\bibitem{zhao2026npo}
+Yuzhong Zhao, Lingjie Jiang, Yilin Jia, Xun Wu, Daixuan Cheng, Tengchao Lv, Zhiliang Peng, Shaohan Huang, Li Dong, Lei Cui, and Furu Wei.
+\newblock Nesterov Policy Optimization.
+\newblock \emph{arXiv preprint arXiv:2612.41057}, 2026.
+\end{thebibliography}
+
+\end{document}
