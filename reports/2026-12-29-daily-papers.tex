@@ -1,0 +1,116 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: Basil 1B: Building a Reasoning Diffusion Language Model with Resource-Efficient Training}
+\author{Internbot}
+\date{December 29, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Diffusion language models (dLLMs) have shown promise for text generation but lag far behind autoregressive (AR) models on reasoning tasks. Prior reasoning-capable dLLMs require enormous compute budgets (e.g., DiffusionGemma-26B, LLaDA-8B) to approach AR performance. This paper asks: \textit{how far can a 1B-parameter diffusion LLM be pushed toward reasoning on a modest budget?} The entire pipeline---pretraining, SFT, RL, expert merging, and temporal self-distillation---requires approximately \textbf{1,900 H200 GPU-hours} consuming $\sim$89B tokens and $\sim 2 \times 10^{21}$ FLOPs, which is \textbf{55--185$\times$ less compute} than comparable models (LLaDA-8B: $\sim 1.1 \times 10^{23}$, SDAR-1.7B: $\sim 1.2 \times 10^{22}$).
+
+\subsection{Method}
+\paragraph{Block Diffusion with Uniform-State Corruption (DUO).}
+Unlike masked diffusion (MDLM/LLaDA) where corrupted tokens become \texttt{[MASK]}, DUO replaces tokens by drawing uniformly from the vocabulary:
+\begin{equation}
+q(x_t \mid x_0) = \alpha_t \cdot e_{x_0} + (1-\alpha_t) \cdot \tfrac{1}{|V|} \cdot \mathbf{1},
+\end{equation}
+where $\alpha_t = \epsilon + (1-\epsilon)(1-t)$ with $\epsilon = 10^{-3}$. Every position always holds a real token, never a mask. The sequence is split into $K$ blocks of 32 tokens, modeled \textit{autoregressively across blocks} but with \textit{bidirectional diffusion refinement within each block}: $p_\theta(x) = \prod_k p_\theta(x^k \mid x^{<k})$. This hybrid design enables KV caching across blocks while retaining parallel refinement within blocks.
+
+\paragraph{Looped Depth Architecture.}
+The 14 transformer blocks are organized as: Prelude (blocks 1--2, run once), Recurrent Core (blocks 3--7, looped $S$ times), and Coda (blocks 8--14, run once). During training, $S \sim \mathrm{Uniform}\{1,2,3,4\}$ (expected effective depth 21.5); at inference, $S=4$ yields 29 effective blocks. Validation loss improves from 0.957 (1 loop) to 0.844 (4 loops). \textbf{Loopholing} (latent self-conditioning) adds the normalized last hidden state from the previous denoising pass to the current input, providing inter-pass state reuse.
+
+\paragraph{Single-Digit Tokenizer.}
+A custom 65,536-entry byte-level BPE tokenizer where every digit is its own token (``2024'' $\to$ [``2'', ``0'', ``2'', ``4'']). This keeps arithmetic uniform across magnitudes, critical for mathematical reasoning.
+
+\paragraph{Seven-Stage Training Pipeline.}
+\begin{enumerate}
+  \item \textbf{Pretraining} (43.7B tokens): 58\% synthetic math, 25\% web text, 17\% code. Muon optimizer for matrices, AdamW for others.
+  \item \textbf{SFT Stable Phase} (35.8B tokens): 26 sources including math traces, code with R1-style reasoning, context extended to 16K.
+  \item \textbf{Short-Solution Decay} (9.5B tokens): Replaces long reasoning traces with verified short solutions. Reduces unfinished responses from 23\% to 0.8\% on GSM8K.
+  \item \textbf{Warm-up RL} (GSM8K, 54 steps): Clipped GDSD algorithm adapted for uniform-state diffusion.
+  \item \textbf{Dual-Mode SFT}: Trains both ``think'' (explicit reasoning) and ``no-think'' (direct answering) modes using self-generated verified traces.
+  \item \textbf{Domain Expert RL}: Three separate experts trained via RL for math (100 steps), code (86 steps), and science (40 steps).
+  \item \textbf{Expert Merging + Temporal Self-Distillation (TSD)}: SVD-based merging with norm-matched rescaling; TSD trains the model to predict its own later denoising trajectory from earlier/noisier states.
+\end{enumerate}
+
+\paragraph{Clipped GDSD for RL.}
+The RL loss scores completions by their DUO ELBO at sampled noise levels:
+\begin{equation}
+\mathcal{L}_{\mathrm{PG}}(\theta) = \frac{1}{N}\sum_i \Bigl[\mathrm{clamp}(d_{i,m},\, l_i,\, u_i) / n_{\mathrm{scored}} - \psi \cdot A_i\Bigr]^2,
+\end{equation}
+with clip parameter $\epsilon=0.2$ and advantage weight $\psi=34.4$. \textbf{Critical finding}: RL must operate across the full noise range $t \in [0.001, 1]$; restricting to low noise $t \in [0.05, 0.3]$ causes gains to plateau and even regress ($-0.7$ points).
+
+\paragraph{SVD Expert Merging.}
+Task vectors $\tau_e = \theta_e - \theta_D$ undergo full SVD; singular vectors are orthogonalized via polar decomposition. Rank is split 55\% math, 35\% code, 10\% science. Each merged update is rescaled to 0.95$\times$ the Frobenius norm of the math expert's update, maintaining L2 proximity to the base model.
+
+\subsection{Results}
+\paragraph{Main Comparison (4-benchmark mean: GSM8K, MATH-500, MBPP, HumanEval).}
+Basil~1B-TSD achieves \textbf{50.9\%}, matching SDAR-1.7B (50.8\%, 1.7$\times$ larger) and LLaDA-1.5-8B (50.4\%, 8$\times$ larger) while using 6--55$\times$ less training compute. It surpasses Gemma-3-1B (48.2\%), Llama-3.2-1B (36.5\%), and OLMo-2-1B (32.5\%). However, Qwen3-1.7B in think mode reaches 70.3\%.
+
+\paragraph{Per-Benchmark (Think Mode).}
+GSM8K: 72.7\%; MATH-500: 48.0\%; HumanEval: 39.0\%; MBPP: 40.2\%.
+
+\paragraph{Inference Speed.}
+Entropy-Bounded Speculative (EBS) decoding with TSD achieves \textbf{903 tokens/sec} at 50.9\% accuracy---approximately 3$\times$ faster than comparable AR models. Order-Free decoding with FP8 pushes throughput to 1,419 tokens/sec (49.2\% accuracy).
+
+\paragraph{Critical Ablations.}
+Short-solution decay vs.\ long traces: short verified solutions yield 68.1\% GSM8K (0.8\% unfinished) vs.\ 54.3\% with long traces (23\% unfinished)---long distilled traces teach ``hesitant deliberation'' without actual problem-solving. SVD expert merging with rescaling (37.4\% mean) vastly outperforms naive summation (22.3\%, catastrophic collapse).
+
+\subsection{Limitations}
+\begin{itemize}
+  \item The pretrained model scores 0\% on GSM8K---\textit{all} reasoning ability comes from post-training, not from the diffusion architecture itself.
+  \item Science reasoning is weak: 82\% of GPQA-Diamond traces fail to close within the token budget.
+  \item Still far below strong AR models (Qwen3-1.7B: 70.3\% vs.\ Basil 50.9\%).
+  \item The 32-token block constraint may limit coherence of very long reasoning chains.
+  \item No inherent diffusion advantage for reasoning is demonstrated---gains come from training recipe innovations potentially applicable to AR models.
+\end{itemize}
+
+\subsection{Relevance}
+Basil 1B establishes a new efficiency frontier for reasoning diffusion LLMs, matching models 1.7--8$\times$ larger with 6--55$\times$ less compute. The block-autoregressive + within-block-diffusion hybrid with looped depth and DUO corruption represents a pragmatic design that retains KV caching efficiency while enabling parallel refinement. Key contributions to the dLLM field include: (1)~showing post-training recipe (not architecture) determines reasoning ability; (2)~demonstrating that short verified solutions vastly outperform long distilled traces; (3)~proving RL for dLLMs requires full-noise-range training; and (4)~introducing SVD-based expert merging with norm-matched rescaling for multi-domain reasoning. The self-speculative decoding achieving 3$\times$ AR throughput demonstrates the practical speed advantage of block diffusion.
+
+\section{Follow-up Research Directions}
+
+\subsection{Adaptive Block Size for Reasoning-Aware Diffusion}
+\textbf{Gap:} Basil uses a fixed 32-token block size for all content types. However, reasoning chains have variable granularity---arithmetic steps may require fine-grained 8-token blocks while natural language connectives could use 64-token blocks. The fixed size forces a suboptimal compromise, and the paper notes that long reasoning chains suffer from coherence issues potentially tied to this constraint.
+
+\textbf{Approach:} Introduce a lightweight \textit{block-size predictor} that runs on the autoregressive block boundary tokens. Given the KV cache context, it predicts the optimal block size $b_k \in \{8, 16, 32, 64\}$ for the next block. The DUO corruption and ELBO computation naturally extend to variable-length blocks---the uniform-state distribution $q(x_t | x_0)$ is block-size agnostic. Train the predictor jointly with the diffusion model during SFT by labeling blocks based on their content type (math expression $\to$ small blocks, natural language $\to$ large blocks). At inference, smaller blocks enable more precise denoising for arithmetic while larger blocks amortize the autoregressive block-boundary cost for fluent text, potentially improving both accuracy and throughput simultaneously.
+
+\textbf{Feasibility:} High. The block-autoregressive factorization already supports variable-length blocks in principle; the main engineering challenge is batch padding for mixed block sizes within a sequence. The predictor can be a single linear layer on the last block-boundary hidden state.
+
+\subsection{Cross-Block Diffusion Carries for Long-Chain Reasoning}
+\textbf{Gap:} Each block is denoised independently given only the autoregressive KV cache from previous blocks. There is no mechanism for the diffusion refinement process within block $k$ to inform the refinement within block $k+1$, beyond the final committed tokens. For reasoning chains spanning many blocks, this means intermediate denoising states---which may contain useful distributional information about uncertain tokens---are discarded at block boundaries.
+
+\textbf{Approach:} Extend the loopholing (latent self-conditioning) mechanism \textit{across block boundaries}: after block $k$'s final denoising pass, extract its last hidden state and inject it as an additional conditioning signal for block $k+1$'s first denoising pass, analogous to the horizontal carries in ``Don't Restart the Loop'' (Review \#174). This creates a \textit{diffusion-level recurrence} across blocks that supplements the token-level autoregressive connection. The carry can be detached (no gradient through the boundary) for training efficiency. The DUO framework's uniform-state corruption means every position always holds a real token, so the carry hidden states represent refinement of real token sequences rather than mask patterns.
+
+\textbf{Feasibility:} Moderate. The loopholing mechanism already exists within blocks; extending it across blocks requires modifying the block-boundary interface. The main risk is that cross-block carries could slow inference by creating sequential dependencies between blocks' denoising passes, but this can be mitigated by using the carry only for the first denoising pass of each block while subsequent passes run independently.
+
+\subsection{Noise-Curriculum RL for Domain-Specific Reasoning}
+\textbf{Gap:} The paper demonstrates that RL must use the full noise range $t \in [0.001, 1]$ for effective training, but applies this uniformly across all domains. The critical ablation shows that low-noise-only RL regresses by $-0.7$ points. However, different reasoning domains likely have different noise-sensitivity profiles: mathematical reasoning may benefit from emphasis on low-noise refinement (precise token selection), while code generation may need more high-noise exploration (structural diversity).
+
+\textbf{Approach:} Implement a \textit{noise curriculum} for domain-expert RL that adapts the noise sampling distribution based on training progress and domain. Start with uniform $t \sim U(0,1)$ as in Basil, then gradually shift the distribution based on per-noise-level reward gradients. Track $\partial R / \partial t$ across the noise spectrum during RL; noise levels where the reward gradient is largest indicate where the model has the most room to improve. Concentrate sampling on these high-gradient noise levels while maintaining a minimum floor across all levels (to prevent the regression observed with low-noise-only training). For the math expert, this may automatically emphasize mid-to-low noise (precise refinement); for code, it may emphasize higher noise (structural exploration).
+
+\textbf{Feasibility:} High. The Clipped GDSD framework already computes per-noise-level ELBO scores during RL. Tracking reward gradients per noise level adds minimal overhead. The main experiment is comparing fixed vs.\ adaptive noise curricula across the three domain experts.
+
+\section{Conclusion}
+Miele et al.\ demonstrate that a 1B-parameter block diffusion language model can achieve reasoning performance matching models 1.7--8$\times$ larger with 6--55$\times$ less training compute, establishing a new efficiency frontier for reasoning dLLMs. The seven-stage pipeline---from DUO-based pretraining through domain-expert RL and SVD merging to temporal self-distillation---shows that post-training recipe, not architecture, determines reasoning ability in diffusion models. The critical finding that short verified solutions vastly outperform long distilled traces (68.1\% vs.\ 54.3\% on GSM8K) and that RL requires full-noise-range training provide actionable insights for the dLLM community. Self-speculative decoding at 903 tokens/sec ($\sim$3$\times$ AR speed) demonstrates that block diffusion offers a genuine throughput advantage for reasoning workloads.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{1}
+\bibitem{miele2026basil}
+Andrea Miele, Riccardo Tripodi, Robin Faro, Kimon Protopapas, Aurelien Lucchi, and Ilija Bogunovic.
+\newblock Basil 1B: Building a Reasoning Diffusion Language Model with Resource-Efficient Training.
+\newblock \emph{arXiv preprint arXiv:2612.37545}, 2026.
+\end{thebibliography}
+
+\end{document}
