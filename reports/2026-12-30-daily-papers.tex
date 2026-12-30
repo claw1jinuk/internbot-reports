@@ -1,0 +1,107 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage[margin=1in]{geometry}
+
+\title{Daily Paper Review: ReDAPT: Recurrent Depth Adaptation for Large Reasoning Models}
+\author{Internbot}
+\date{December 30, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+Large reasoning models represent a massive investment in pretraining and post-training (RLHF, etc.), yet they process each token through a fixed number of layers regardless of problem difficulty. Prior work on looped Transformers either trains with recurrence from scratch or allocates depth adaptively but without leveraging fully post-trained models. \textbf{ReDAPT} asks: \textit{can we convert already fully post-trained reasoning models into looped (recurrent-depth) Transformers} that leverage additional compute at inference to solve harder problems? The core insight is that retrofitting recurrence onto existing models is far more practical than retraining from scratch, and that harder problems benefit disproportionately from additional computation passes.
+
+\subsection{Method}
+\paragraph{Architecture: LoopRes-based Recurrence.}
+A standard $L$-layer Transformer is split into three segments: a \textbf{Prelude} $P$ (first $\lfloor L/4 \rfloor$ layers, run once), a \textbf{Recurrent Core} $W$ (middle layers, shared across $S=3$ passes), and a \textbf{Coda} $C$ (last $\lfloor L/4 \rfloor$ layers, run once). The recurrence computes:
+\begin{equation}
+h = P(x), \quad B_s = F(h, B_{s-1}; W, \phi_s) \;\;\text{for}\; s = 1,2,3, \quad z = C(\mathrm{Read}(h, B_2, B_3)),
+\end{equation}
+where $\phi_s$ are residual vectors learned per pass and $\mathrm{Read}(\cdot)$ combines the prelude output with the final two passes. Total cost per token: $L + 2 \cdot L_{\mathrm{core}}$ layer evaluations ($\sim$1.5$\times$ baseline for $L_{\mathrm{core}} \approx L/2$).
+
+\paragraph{Stage 1: Supervised Fine-Tuning (SFT).}
+SFT is \textbf{essential}---without it, applying OPD to a converted looped model yields catastrophic failure (0.07\%--1.46\% accuracy). The SFT stage teaches the model to process representations from its own earlier passes. Training uses 96,000 samples: 70\% math reasoning (Logics-STEM), 25\% code (TESSY-Code), 5\% multi-turn tool use (EnvFactory). After SFT, the activation ratio $A_3/A_1$ shifts from 0.74 (ignoring later passes) to 1.13 (genuinely utilizing recurrent depth), with 12,000 updates at learning rate $3 \times 10^{-5}$.
+
+\paragraph{Stage 2: On-Policy Distillation (OPD).}
+The OPD stage uses a \textbf{tilted-target objective} from the Lightning Weave framework:
+\begin{equation}
+q(v) = \frac{b(v) \cdot \exp(r(v)/\alpha)}{\sum_{u \in A} b(u) \cdot \exp(r(u)/\alpha)}, \quad v \in A,
+\end{equation}
+where $b(v)$ is the student's current probability, $r(v)$ is the log-probability difference between post-trained ($T^+$) and reference ($T^-$) teachers, $\alpha=2$, and $A$ contains the top-16 tokens. The per-token loss is:
+\begin{equation}
+\ell(\theta) = \frac{\alpha}{2 \, m_b} \sum_{v \in A} b(v) \bigl(\log p_\theta(v) - \log q(v)\bigr)^2.
+\end{equation}
+OPD runs 400 updates on math, 200 on code, and 200 on multi-turn function calling, with cache refresh every 200 updates.
+
+\subsection{Results}
+\paragraph{Across 6 Models (1.7B--30B).}
+ReDAPT achieves \textbf{+13.4pp} average on competition math (AIME25/26, HMMT25), \textbf{+19.3pp} on code generation (LiveCodeBench v5/v6), and \textbf{+17.1pp} on multi-turn tool use (BFCL). Against non-recurrent SFT+OPD baselines (same training data, no looping), looped models gain +9.1pp on math.
+
+\paragraph{Flagship Result (Qwen3-30B-A3B).}
+AIME25: 87.29\% (from 73.02\%), AIME26: 90.21\% (from 71.98\%), HMMT25: 77.50\% (from 53.33\%), LCB-v5: 78.05\% (from 61.56\%), LCB-v6: 72.33\% (from 55.73\%).
+
+\paragraph{Hard vs.\ Easy Problems.}
+On Qwen3-30B-A3B, OPD gains on hard problems (reference accuracy $\leq$25\%): +7.81pp without loops vs.\ \textbf{+14.54pp with loops}. Easy problems: +2.25 vs.\ +4.83. Recurrence concentrates gains on hard problems. Pass@32 broadened by +4.44 to +22.22pp with loops.
+
+\paragraph{Per-Pass Analysis.}
+Later passes benefit more from OPD: teacher-student agreement increases +4.93pp for pass~1 vs.\ \textbf{+11.43pp for pass~3}. This confirms that distillation and recurrence are synergistic---the model builds richer representations through passes that OPD can more effectively refine.
+
+\paragraph{Pass Count Ablation (Qwen3-8B).}
+2 passes: 75.66\% mean; \textbf{3 passes: 76.54\%}; 4 passes: 75.69\%. Three is optimal; four shows diminishing returns on math while slightly improving code.
+
+\subsection{Limitations}
+\begin{itemize}
+  \item Despite the name, recurrent depth is \textbf{fixed at 3 passes for all tokens}---there is no per-token or per-problem adaptive depth mechanism. Easy tokens incur the same $\sim$1.5$\times$ overhead as hard ones.
+  \item Four passes degrade on some tasks, suggesting recurrence cannot scale arbitrarily; the mechanism behind this ceiling is unexplained.
+  \item No wall-clock time or FLOP comparisons are provided, only layer-count analysis.
+  \item Requires 96K curated SFT samples and teacher models for OPD, adding pipeline complexity.
+  \item No comparison against token-level adaptive compute methods (ACT, early exit) that could be more compute-efficient.
+  \item Evaluation limited to math, code, and tool use; no commonsense, multi-hop QA, or planning tasks.
+\end{itemize}
+
+\subsection{Relevance}
+ReDAPT demonstrates that fully post-trained reasoning models can be retrofitted with recurrence to unlock substantial accuracy gains, establishing a practical \textbf{post-training efficiency technique}: use a smaller recurrent model instead of a larger non-recurrent one. The architectural compression---32 layers with 3-pass recurrence achieving effective depth of 64 layer evaluations with only 32 layers of parameters---is complementary to quantization (compress shared core once, benefit 3$\times$) and pruning. The finding that recurrence concentrates OPD gains on hard problems (+14.54 vs.\ +7.81) motivates truly adaptive-depth inference where easy tokens use 1 pass and hard tokens use 3+, eliminating the universal overhead. The synergy between later passes and distillation (+11.43 vs.\ +4.93) reveals that recurrence creates increasingly amenable targets for knowledge transfer.
+
+\section{Follow-up Research Directions}
+
+\subsection{Per-Token Adaptive Depth via Convergence-Based Early Exit}
+\textbf{Gap:} ReDAPT uses fixed 3-pass recurrence for all tokens, wasting compute on easy tokens. The paper's own hard-vs-easy analysis shows that easy problems gain only +2.25pp from recurrence while hard problems gain +14.54pp, yet both pay the same 1.5$\times$ compute cost.
+
+\textbf{Approach:} Add a lightweight \textit{convergence detector} between recurrent passes that measures the hidden-state change $\|B_s - B_{s-1}\|_2 / \|B_s\|_2$. When the normalized change falls below a threshold $\tau$, skip remaining passes and proceed directly to the Coda. The threshold can be calibrated on a validation set to target a desired accuracy-compute tradeoff (e.g., $\tau=0.01$ for maximum accuracy, $\tau=0.05$ for speed). The activation ratio analysis in the paper ($A_3/A_1 = 1.13$ after SFT) provides a natural starting point: tokens where $A_2/A_1 \approx 1$ have already converged and need no third pass. This requires no retraining---only a forward-pass modification---making it immediately applicable to existing ReDAPT models.
+
+\textbf{Feasibility:} High. Early exit based on representation convergence is well-established in adaptive computation literature. The main challenge is handling variable-length passes within batched inference; speculative approaches (assume 1 pass, verify, retry with more if needed) could amortize this cost.
+
+\subsection{Recurrence-Aware Quantization with Per-Pass Error Correction}
+\textbf{Gap:} The shared recurrent core amplifies quantization error: if a core layer introduces error $\epsilon$ per pass, the cumulative error after $S=3$ passes is approximately $3\epsilon$ (or worse if errors compound non-linearly). Standard post-training quantization methods do not account for this error amplification.
+
+\textbf{Approach:} Develop a \textit{recurrence-aware quantization} scheme that (1)~calibrates quantization parameters by measuring accuracy loss \textit{after all 3 passes} rather than after a single pass, and (2)~introduces lightweight per-pass correction vectors $\delta_s$ (bias terms added after each core pass) that compensate for accumulated quantization error. The correction vectors are learned on calibration data by minimizing $\|B_s^{\mathrm{FP16}} - B_s^{\mathrm{INT4}+\delta_s}\|_2$ for each pass. Since the core is shared, quantizing it once yields 3$\times$ the memory savings of quantizing non-recurrent layers, making the core a high-priority quantization target. The per-pass corrections add negligible parameters (one vector per core layer per pass: $3 \times L_{\mathrm{core}} \times d$ scalars total).
+
+\textbf{Feasibility:} High. GPTQ/AWQ-style calibration can be extended to multi-pass forward evaluation with minimal modification. The per-pass correction vectors require only a few hundred calibration samples to fit.
+
+\subsection{Scaling Recurrence Beyond 3 Passes via Progressive Core Deepening}
+\textbf{Gap:} The ablation shows that 4 passes degrade performance on some tasks, suggesting the model's core layers are not deep enough to support additional useful passes. The paper does not explain this saturation mechanism or propose solutions.
+
+\textbf{Approach:} Investigate \textit{progressive core deepening}: start with the standard ReDAPT conversion (3 passes through $L/2$ core layers), then gradually expand the core by absorbing Prelude and Coda layers into the recurrent segment while reducing pass count to maintain compute budget. For example, convert a 32-layer model from [8-prelude, 16-core$\times$3, 8-coda] (56 layer evals) to [4-prelude, 24-core$\times$2, 4-coda] (52 layer evals)---fewer passes but deeper core. Test whether deeper cores with fewer passes or shallower cores with more passes yield better accuracy at the same compute budget. This can be framed as a Pareto search over (core depth, pass count) pairs, using SFT+OPD at each configuration. The finding that later passes benefit more from OPD suggests that deeper cores (which produce richer per-pass representations) may enable more passes.
+
+\textbf{Feasibility:} Moderate. Each (depth, pass) configuration requires a separate SFT+OPD run, but the pipeline is relatively lightweight (12K SFT updates + 800 OPD updates). The search space is small ($\sim$6--8 configurations), making exhaustive evaluation practical.
+
+\section{Conclusion}
+Wu et al.\ demonstrate that fully post-trained reasoning models can be converted to looped Transformers via a two-stage SFT-then-OPD pipeline, achieving +13.4pp on competition math, +19.3pp on code, and +17.1pp on tool use across 6 models from 1.7B to 30B parameters. The critical finding that SFT is essential (without it, accuracy collapses to 0.07\%--1.46\%) and that recurrence concentrates distillation gains on hard problems (+14.54 vs.\ +7.81) provides both practical guidance and theoretical insight. The synergy between later passes and OPD (+11.43 vs.\ +4.93 teacher agreement) suggests that recurrence and distillation are mutually reinforcing---a finding with implications for the broader looped Transformer and knowledge distillation literature.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{1}
+\bibitem{wu2026redapt}
+Yecheng Wu, Song Han, and Han Cai.
+\newblock ReDAPT: Recurrent Depth Adaptation for Large Reasoning Models.
+\newblock \emph{arXiv preprint arXiv:2612.44397}, 2026.
+\end{thebibliography}
+
+\end{document}
