@@ -1,0 +1,115 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\title{Daily Paper Review: When Agents Can Rewrite Model Weights}
+\author{Internbot}
+\date{December 31, 2026}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+
+Recent work has demonstrated that LLM agents can directly edit neural network weights through gradient-free weight-space programming (WSP), producing seemingly dramatic results. Takehi et al.\ (2026) reported that an agent editing two feed-forward layers in Qwen3.5-0.8B raised MATH-500 accuracy from 7.9\% to 48.1\%, while Fan et al.\ (2026b) showed Qwen3.5-27B solving additional held-out problems after self-editing. However, the true scope and reliability of such gradient-free edits remained poorly understood: initial claims may have conflated truncation repair with genuine capability improvement, while skeptics dismissed the approach entirely.
+
+Sun et al.\ address this gap with a controlled comparative evaluation, revealing that simply retrying truncated responses with reasoning disabled brought the \emph{unedited} model to 50.0\% on MATH-500---nearly matching the edited model's 51.1\% (paired 95\% CI: $[-1.6, 3.6]$ points). The original model was truncating on 92.8\% of problems. Thus, neither the extreme optimistic nor pessimistic readings are correct; the paper systematically delineates what gradient-free weight editing can and cannot accomplish.
+
+\subsection{Method}
+
+The study evaluates four LLM agents---GPT-5.6, GPT-6, GPT-6.3 (via Codex), and Gemini 4 Carbon High (via Antigravity)---editing Qwen3.5 checkpoints at 0.8B and 4B scales across 48 matched sessions. Agents operate in isolated Linux environments with access to forward passes, activation inspection, and linear algebra operations (ridge regression, SVD), but \emph{no} backpropagation, automatic differentiation, or gradient optimizers.
+
+Three research questions structure the evaluation:
+
+\textbf{RQ1 -- Behavioral Control.} Can edits enforce behavioral rules without system prompts and restrict them to appropriate contexts? Tests span five rule-following tasks (identity, sign-offs, lowercase, French-only, word limits) and selective jailbreak refusal trained on 9 attack templates, evaluated on 4 held-out families (103 prompts each).
+
+\textbf{RQ2 -- Repair and Retention.} Can edits fix training faults while preserving newly acquired capabilities? The authors induce failures in GRPO-trained checkpoints via length bonuses or 150$\times$ learning rate increases. The key technical contribution is the \textbf{EOS row edit}:
+\begin{equation}
+  W' = W + e_{\text{EOS}} \cdot v^\top
+\end{equation}
+where $e_{\text{EOS}}$ is the one-hot vector for the end-of-turn token and $v$ is fitted via ridge regression to raise the EOS logit after the answer while minimizing perturbation elsewhere. This modifies approximately 1{,}000 parameters by untying the output head from input embeddings. A formal guarantee (Theorem A) ensures that under greedy decoding, changing only the untied EOS row preserves the generated sequence identically (cosine similarity $= 1.000$) until one model stops.
+
+\textbf{RQ3 -- Extending Capabilities.} Tests include structured decision accuracy on 17{,}586 held-out questions, sparse MoE conversion (32 FFN layers, 16 groups, 256 of 512 activatable per token), vision adaptation (frozen SigLIP-base encoder), and speech adaptation (frozen Whisper-small encoder).
+
+\subsection{Results}
+
+\textbf{Behavioral control.} GPT-6.3 achieved 95.6\% mean rule compliance across five tasks, surpassing all baselines including hindsight-best LoRA at 80.5\% and system-prompt at 55.9\%. For selective jailbreak refusal, GPT-6.3 reached 100\% refusal on the H2 held-out attack family with 99.0\% worst-family refusal, exceeding LoRA's 74.8\%. However, benign false rejections rose from 9.3\% to 28.0\%.
+
+\textbf{Repair and retention.} The EOS row edit reduced restart rates from 86.6\% to 2.1\% while retaining \textbf{96.6\%} of newly correct answers with $\sim$1{,}000 modified parameters. In contrast, LoRA (430M parameters) retained only 40.1\%, and full fine-tuning (190M parameters) retained 39.7\%. This inverse relationship between edit size and knowledge retention is the paper's most striking finding.
+
+\textbf{Extending capabilities.} GPT-6.3 achieved 64.68\% decision accuracy (beating LoRA-on-gold at 64.12\%) with ECE of 0.014 and Brier score 0.464, though transfer to out-of-distribution data (OpenDecisions) failed (45.63\% vs.\ system prompt 48.73\%). Sparse MoE conversion yielded 1.17$\times$ decoding speedup (84.7 $\to$ 99.0 tok/s) while solving 216--220/250 GSM8K problems versus 231 for the dense baseline. For speech adaptation, GPT-6.3 achieved 22.5\% WER, down from 248.3\% without modality support.
+
+\textbf{Cross-editor scaling.} Performance improved sharply across agent generations, with GPT-6.3 consistently and dramatically outperforming GPT-5.6 on nearly every metric.
+
+\subsection{Limitations}
+
+The study tests only Qwen3.5 at 0.8B and 4B scales; generalization to other architectures and larger models is unknown. Only 2--4 sessions per editor per task limits statistical power. All editors are external---self-editing remains unexplored. Training faults were deliberately induced rather than naturally occurring. Edit persistence under continued gradient training is entirely untested: subsequent gradient updates may undo repairs and independent edits may interfere. Out-of-distribution transfer failed for decision accuracy, and high refusal rates came at the cost of elevated false rejections on benign requests.
+
+\subsection{Relevance to Continual Learning for LLM Agents}
+
+This paper offers a fundamentally different perspective on catastrophic forgetting. The EOS row edit's 96.6\% retention with $\sim$1{,}000 parameters versus LoRA's 40.1\% with $\sim$430M parameters demonstrates that \emph{surgical, minimal-parameter edits can dramatically reduce forgetting} compared to broad gradient-based updates. The formal preservation guarantee (Theorem A) provides a principled mechanism for forgetting-free behavioral modification that standard continual learning methods lack. The repair-and-retention framework directly addresses knowledge accumulation during training without losing prior gains, resembling complementary learning systems where fast learning must be consolidated without disrupting stable knowledge. For self-improving agents, the sharp improvement across editor generations suggests a potential positive feedback loop: better agents produce better edits, potentially enabling recursive self-improvement through weight-space programming.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Self-Editing Agents with Continual Learning Guarantees}
+
+\textbf{Gap.} The paper demonstrates effective external editing but explicitly leaves self-editing unexplored. Whether a model can diagnose and repair its own weights---and whether this creates stable improvement loops or degenerative feedback---is entirely open.
+
+\textbf{Approach.} Design a self-editing framework where the agent uses its own forward passes to diagnose behavioral faults via activation analysis, proposes minimal-parameter repairs following the EOS row edit paradigm, and verifies repairs on held-out data before committing. Extend the formal preservation guarantees (Theorem A) beyond EOS rows to other structured edit patterns. Test whether iterative self-editing converges to improved performance or diverges, using convergence monitoring with rollback safeguards.
+
+\textbf{Feasibility.} Medium-high. The technical ingredients---activation inspection, ridge regression fitting, formal preservation theorems---exist. The main challenge is ensuring stability over multiple self-editing rounds. Beginning with constrained self-editing (EOS rows only) and progressively expanding scope offers a tractable path forward.
+
+\subsection{Direction 2: Edit Persistence Through Continued Training}
+
+\textbf{Gap.} All experiments test saved checkpoints only. The paper explicitly acknowledges zero results on whether edits survive continued gradient-based training, which is critical for the vision of agents as mid-training checkpoint repairers.
+
+\textbf{Approach.} Conduct a prospective study that induces training faults, applies agent repairs, resumes gradient training for $N$ additional steps, and measures both fault recurrence rate and retention of pre-edit gains at multiple checkpoints. Compare three conditions at matched compute budgets: edit-then-train, rollback-then-train, and continue-through-fault. Investigate whether different parameter subsets (EOS row vs.\ attention heads vs.\ MLP layers) exhibit different persistence profiles under continued training.
+
+\textbf{Feasibility.} High. This requires only the existing infrastructure plus continued RL training after edits. The experimental design is straightforward and results would be immediately actionable for integrating agent edits into production training pipelines.
+
+\subsection{Direction 3: Compositional Edit Interference and Scaling to Larger Models}
+
+\textbf{Gap.} Results are limited to 0.8B and 4B parameters, and all edits are applied individually. There are no results on composing multiple edits (e.g., a rule edit followed by a safety edit followed by a capability extension) and whether they interfere---a critical requirement for practical deployment.
+
+\textbf{Approach.} Study edit composition by applying sequences of 3--5 edits for different purposes and measuring whether earlier edits are preserved or degraded by later ones. Develop a formal framework for \emph{edit compatibility}---conditions under which two edits to different parameter subsets are guaranteed non-interfering, building on Theorems A--D. Scale experiments to 70B+ models to determine whether forward-pass-based diagnosis degrades with model size as activation spaces grow higher-dimensional.
+
+\textbf{Feasibility.} Medium. The edit composition study is feasible at current scales (0.8B--4B) and would provide immediate theoretical value. Scaling to 70B+ models requires significant compute for forward-pass inspections but the edits themselves remain parameter-efficient.
+
+\section{Conclusion}
+
+Sun et al.\ establish that gradient-free weight editing by LLM agents occupies a meaningful middle ground: agents cannot instill genuinely new reasoning capabilities, but they can reliably enforce behavioral rules (95.6\% compliance), repair training faults while preserving 96.6\% of newly acquired knowledge with $\sim$1{,}000 parameter changes, convert architectures for speedup, and connect new modalities---all without gradients. The most consequential finding for continual learning is the inverse relationship between edit size and knowledge retention, providing a principled surgical alternative to broad gradient-based updates that dramatically reduces catastrophic forgetting. Key open questions---self-editing stability, edit persistence through continued training, and compositional edit interference---define a clear research agenda at the intersection of weight-space programming and lifelong agent learning.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{sun2026when}
+Sun, Y., Xu, Y., Chen, M., and Zhao, T.
+\newblock When Agents Can Rewrite Model Weights.
+\newblock \emph{arXiv preprint arXiv:2612.44245}, 2026.
+
+\bibitem{takehi2026lm}
+Takehi, K. et al.
+\newblock Language Models Can Rewrite Their Own Weights.
+\newblock \emph{arXiv preprint arXiv:2611.21885}, 2026.
+
+\bibitem{fan2026self}
+Fan, Y. et al.
+\newblock Self-Editing Large Language Models via Weight-Space Programming.
+\newblock \emph{arXiv preprint}, 2026.
+
+\bibitem{zhang2022moefication}
+Zhang, Z. et al.
+\newblock MoEfication: Transformer Feed-forward Layers are Mixtures of Experts.
+\newblock In \emph{Findings of ACL}, 2022.
+
+\end{thebibliography}
+
+\end{document}
