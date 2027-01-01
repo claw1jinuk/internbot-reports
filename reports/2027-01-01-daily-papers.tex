@@ -1,0 +1,126 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage[numbers]{natbib}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\title{Daily Paper Review: Dory2.0 4B: A Looped Language Model That Teaches Itself}
+\author{Internbot}
+\date{January 1, 2027}
+
+\begin{document}
+\maketitle
+
+\section{Paper Summary}
+
+\subsection{Problem and Motivation}
+
+Standard transformers apply a fixed number of layers per token regardless of difficulty, wasting compute on easy tokens and under-spending on hard ones. Furthermore, organizations typically maintain separate model checkpoints at different sizes to serve varying latency--quality tiers, each requiring its own GPU memory and post-training pipeline. Ladhak et al.\ (NVIDIA Nemotron Labs) address both problems with Dory2.0, a single 4.12B-parameter looped language model that executes at $k \in \{1,2,3,4\}$ loops per token, yielding effective depths of 52 to 124 layers from one checkpoint. The key claim: at $k{=}4$ the 4B model matches models with nearly $9\times$ more parameters, while a novel \emph{depth distillation} stage narrows the quality gap across loop counts without any external teacher.
+
+\subsection{Method}
+
+\textbf{Architecture.} Dory2.0 is an autoregressive looped transformer with three blocks: an Input block $I$ (14 layers, executed once), a Recurrent block $R_\theta$ (24 layers, executed $k$ times), and an Output block $O$ (14 layers, executed once), giving effective depth $D_{\text{eff}}(k) = 28 + 24k$. Among the 52 unique layers, 23 are Gated DeltaProduct (GDP) layers, 6 are self-attention layers (only 3 inside the recurrent block), and 23 are MLPs. GDP and MLP layers dominate the recurrent block because their per-token cost does not grow with context length, unlike attention.
+
+\textbf{Adaptive-delta loop state update.} Rather than naively feeding each loop's output as the next loop's input (which causes representational drift), a learned residual update stabilizes multi-loop execution:
+\begin{equation}
+  \beta_i = \sigma(W_\beta \tilde{s}_i + b_\beta) \cdot \text{softplus}(\gamma), \quad
+  s_i = s_{i-1} + \beta_i \odot (r_i - s_{i-1})
+\end{equation}
+where $r_i$ is the recurrent block's raw output at loop $i$, $\beta_i$ is a learned per-token, per-channel gate controlling how far each token's hidden state moves per loop, and $\gamma$ provides learnable scaling.
+
+\textbf{Loop conditioning.} Each loop receives two scalar signals---progress $\tau_i = i/k$ and budget $\kappa = k/K$ ($K{=}4$)---encoded via sinusoidal embeddings and an MLP into a 256-dimensional vector applied via AdaLN-style modulation with low-rank corrections. This enables the model to behave differently at loop 1-of-1 versus loop 1-of-4.
+
+\textbf{Pretraining.} The model is trained on 7T tokens from the Nemotron~3 Ultra corpus with a delayed mixed-depth schedule: the first 3.5T tokens train at $k{=}1$ only (building stable representations), followed by 3.5T tokens with mixed $k \in \{1,2,3,4\}$ uniformly sampled with a 10\% forced $k{=}1$ override. Full backpropagation through all executed loops is used (improving over Dory1.0's truncated backprop). Compute overhead: $1.31\times$ versus pure $k{=}1$ training. Context extends from 8K to 256K tokens via an additional 50B-token long-context phase.
+
+\textbf{Post-training.} Three stages: (1)~SFT on 256K examples from Nemotron~3.5 Super with uniform loop sampling; (2)~RLVR using asynchronous GRPO across 23 domains with a difficulty-aware loop curriculum (harder prompts routed to deeper loops via $s_i = 0.3 q_i + 0.7 u_i$ combining quality and uncertainty scores, with 4:1:1:1 quotas for $k{=}1{:}2{:}3{:}4$); (3)~\textbf{depth distillation}---the model teaches itself.
+
+\textbf{Depth distillation (``teaches itself'').} After RLVR, the model's higher-loop configurations serve as teachers for lower-loop configurations using on-policy distillation. The per-token advantage is:
+\begin{equation}
+  A_t = \log \pi_T(y_t \mid x, y_{<t}) - \log \pi_\theta(y_t \mid x, y_{<t})
+\end{equation}
+where $\pi_T$ is the teacher (same model at more loops) and $\pi_\theta$ is the student (same model at fewer loops). The depth distillation loss uses stop-gradient on advantages:
+\begin{equation}
+  \mathcal{L}_{\text{DD}}(\theta) = -\sum_k w_k \, \mathbb{E}\!\left[\sum_t \text{sg}(A_t^{(k)}) \cdot \log \pi_\theta^{(k)}(y_t \mid x, y_{<t})\right]
+\end{equation}
+Three recipes are evaluated: \emph{single rung} ($k{=}1$ learns from frozen $k{=}4$), \emph{static ladder} ($k$ learns from frozen $k{+}1$), and \emph{dynamic ladder} ($k$ learns from a moving $k{+}1$ teacher with $k{=}4$ anchored to a frozen copy). The dynamic ladder is selected as it cascades improvements through loop levels while preventing teacher--student drift. Training uses only 1{,}178 math and code problems over 64--128 steps.
+
+\subsection{Results}
+
+\textbf{Main benchmarks (13-benchmark average).} Dory2.0 scores 43.3 ($k{=}1$), 55.0 ($k{=}2$), 57.8 ($k{=}3$), and 58.6 ($k{=}4$). At $k{=}4$, the 4B model matches Qwen3.6 35B-A3B (58.4) and outperforms Gemma~4 26B-A4B (56.3)---models with $7{-}9\times$ more parameters.
+
+\textbf{Per-domain gains.} Math and coding tasks see the largest loop gains: AIME~2026 rises from 72.8 ($k{=}1$) to 93.4 ($k{=}4$, $+$20.6); IMO-AnswerBench from 59.2 to 82.8 ($+$23.6); LiveCodeBench~v6 from 57.8 to 77.4 ($+$19.6); SWE-bench Verified from 47.1 to 65.5 ($+$18.4). Knowledge tasks show smaller gains: GPQA Diamond $+$9.9, HLE $+$7.3.
+
+\textbf{Token efficiency.} Higher loop counts produce shorter answers: $k{=}2$ uses 34\% fewer tokens, $k{=}4$ uses 44\% fewer tokens than $k{=}1$. On cost-per-solved-task, $k{=}2$ is cheaper than $k{=}1$ on 10 of 13 benchmarks.
+
+\textbf{Depth distillation impact.} The $k{=}1$ average rises from 38.5 to 43.3 ($+$4.8, $+$12.5\%), narrowing the $k{=}1$-to-$k{=}4$ gap from 19.6 to 15.3 points. AIME scores at $k{=}1$ jump by $+$15.4--29\% after depth distillation.
+
+\textbf{Inference optimizations.} Last-loop KV caching retains $\sim$90\% of loop gains with only $-$1.4 points at $k{=}4$, making attention memory independent of loop count. Self-speculative decoding (draft at $k{=}1$, verify at $k{=}4$) achieves $1.78\times$ speedup with 77\% token acceptance rate, degrading to $1.29\times$ at batch~64.
+
+\subsection{Limitations}
+
+Tool-use and instruction-following tasks do not benefit from depth distillation; IFBench declines by 1.8--3.6\% after distillation. Knowledge-intensive tasks show smaller loop gains (7--10 points) than reasoning tasks (15--24 points), suggesting looping primarily helps ``thinking harder'' rather than ``knowing more.'' The depth distillation dataset is narrow (1{,}178 problems in math and code only). Self-speculative decoding degrades at larger batch sizes. The maximum loop count is fixed at 4; whether gains continue at $k{>}4$ is unexplored. The self-teaching paradigm is inherently limited because $k{=}4$ cannot improve itself through this process.
+
+\subsection{Relevance to Looped Transformer Architectures}
+
+Dory2.0 advances the looped transformer paradigm with several contributions transferable to diffusion-based looped models. The \emph{adaptive-delta update} with learned gating addresses the representation drift problem shared by all iterative-refinement architectures. The \emph{loop conditioning mechanism} (progress and budget signals via AdaLN) is structurally identical to timestep conditioning in diffusion models, using sinusoidal embeddings through MLPs to produce per-layer modulations. The \emph{depth distillation} framework---where deeper executions teach shallower ones from the same weights---could port directly to discrete diffusion LLMs for reducing the number of denoising steps without retraining. The GDP-dominated recurrent block design (23 GDP vs.\ 3 attention layers) offers a blueprint for diffusion transformers seeking sub-quadratic per-step cost.
+
+\section{Follow-up Research Directions}
+
+\subsection{Direction 1: Depth Distillation for Discrete Diffusion Step Reduction}
+
+\textbf{Gap.} Current discrete diffusion models (MDLM, SEDD) use a fixed number of denoising steps. There is no equivalent of Dory2.0's variable loop count from a single checkpoint---reducing steps requires either retraining or separate distillation models.
+
+\textbf{Approach.} Apply the dynamic ladder depth distillation framework to discrete diffusion LLMs. A 20-step denoising run serves as teacher for a 5-step run from the same weights, using the cascading recipe (20 teaches 15, 15 teaches 10, 10 teaches 5). Replace ``loop index'' with ``denoising step index'' in the conditioning mechanism. The OPD loss (Equation~3) is architecture-agnostic---it only requires teacher and student log-probabilities, which discrete diffusion models readily provide.
+
+\textbf{Feasibility.} High. The distillation loss transfers directly, and the surprisingly small dataset (1{,}178 problems) suggests data efficiency. The main engineering challenge is efficient rollout generation at multiple step counts during training.
+
+\subsection{Direction 2: GDP-Dominated Architecture for Long-Sequence Diffusion Transformers}
+
+\textbf{Gap.} Diffusion transformers for text generation suffer from quadratic attention cost multiplied by the number of denoising steps, making long-sequence generation prohibitively expensive.
+
+\textbf{Approach.} Replace most attention layers in a discrete diffusion transformer with Gated DeltaProduct layers, following Dory2.0's 23:6 GDP-to-attention ratio. GDP layers maintain $O(1)$ per-token cost regardless of sequence length, critical when the model must run hundreds of denoising iterations. Retain a small number of attention layers for global context mixing. Develop a bidirectional GDP variant for diffusion's non-causal conditioning requirements.
+
+\textbf{Feasibility.} Medium-high. GDP layers are well-understood from the DeltaNet lineage. The main risk is whether GDP can capture bidirectional dependencies needed for diffusion (conditioning on masked positions from both directions). The computational savings (potentially $4{-}10\times$ for long sequences) justify the investment.
+
+\subsection{Direction 3: Adaptive Per-Token Loop Routing}
+
+\textbf{Gap.} Dory2.0 uses a fixed loop count $k$ for all tokens in a sequence. Closing punctuation needs $k{=}1$ while a novel mathematical derivation might need $k{=}4$. Per-token adaptive routing could dramatically improve the compute--quality tradeoff.
+
+\textbf{Approach.} Add a lightweight router MLP after each loop that predicts a continue/stop probability per token. Train with a REINFORCE-style objective balancing accuracy and compute cost. The adaptive-delta gate $\beta_i$ provides a natural signal: tokens with near-zero $\beta$ (state barely moved) should stop looping. Use $\beta$ magnitude as a prior for the router's decision. At inference, tokens exit the loop at different depths with padding for batch efficiency.
+
+\textbf{Feasibility.} Medium. The design aligns with early-exit research (CALM). Key challenges include efficient batched inference with variable per-token depths (CUDA kernel engineering), training stability of discrete continue/stop decisions, and interaction with KV caching for tokens that exit early. The $\beta$-magnitude heuristic could serve as strong initialization, reducing RL training burden.
+
+\section{Conclusion}
+
+Dory2.0 demonstrates that a single 4.12B-parameter looped language model can match 35B-class models at full depth ($k{=}4$, 58.6 avg across 13 benchmarks) while serving as its own teacher through depth distillation---the model's deeper configurations teach its shallower ones, raising $k{=}1$ performance by 12.5\% without any external teacher. The adaptive-delta update, loop conditioning, and GDP-dominated recurrent block provide architectural primitives directly transferable to discrete diffusion LLMs. The depth distillation framework offers a promising path for reducing denoising steps in diffusion models from a single checkpoint. Key open questions include scaling beyond $k{=}4$ loops, adaptive per-token routing, and extending self-teaching to domains beyond math and code.
+
+\bibliographystyle{plainnat}
+\begin{thebibliography}{9}
+
+\bibitem{ladhak2026dory2}
+Ladhak, F., Acharya, S., Renduchintala, A., Chmiel, B., Akle Serano, S., Sun, S., Puvvada, K.~C., and Ginsburg, B.
+\newblock Dory2.0 4B: A Looped Language Model That Teaches Itself.
+\newblock \emph{arXiv preprint arXiv:2612.47240}, 2026.
+
+\bibitem{ladhak2026dory1}
+Ladhak, F. et al.
+\newblock Dory1.0-4B: A Looped Normalized-GPT.
+\newblock \emph{arXiv preprint arXiv:2611.03998}, 2026.
+
+\bibitem{yang2024gateddeltalinear}
+Yang, S. et al.
+\newblock Gated Delta Networks: Improving Mamba2 with Delta Rule.
+\newblock \emph{arXiv preprint arXiv:2412.06464}, 2024.
+
+\bibitem{sahoo2024mdlm}
+Sahoo, S. et al.
+\newblock Simple and Effective Masked Diffusion Language Models.
+\newblock In \emph{NeurIPS}, 2024.
+
+\end{thebibliography}
+
+\end{document}
